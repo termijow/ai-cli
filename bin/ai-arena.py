@@ -48,6 +48,7 @@ from gguf_utils import (
     is_secondary_split_gguf,
     split_base_stem,
 )
+from snake_verifier import evaluate_snake_html
 
 MODELS_DIR = PROJECT_ROOT / "models"
 PRESETS_DIR = PROJECT_ROOT / "presets"
@@ -722,187 +723,8 @@ def extract_html_code(text):
 
 
 def evaluate_code_deep(code_str):
-    """
-    Suite profunda de verificación automatizada (Harness de Calidad).
-    Valida estructura HTML, sintaxis JavaScript con Node.js, Canvas 2D, Web Audio API,
-    controles táctiles, localStorage y ausencia de placeholders.
-    """
-    score = 0
-    passed = []
-    failed = []
-
-
-    # 1. Estructura HTML y Meta viewport (15 pts)
-    if "<!DOCTYPE html>" in code_str or "<html" in code_str:
-        score += 10
-        passed.append("Estructura HTML5 válida (+10)")
-    else:
-        failed.append("Falta declaración <!DOCTYPE html> o estructura <html> básica.")
-
-
-    if 'name="viewport"' in code_str or "viewport" in code_str.lower():
-        score += 5
-        passed.append("Meta viewport para responsividad móvil (+5)")
-    else:
-        failed.append("Falta meta viewport para adaptación móvil (<meta name='viewport' content='width=device-width, initial-scale=1.0'>).")
-
-
-    # 2. Sintaxis JavaScript mediante Node.js (15 pts)
-    js_code = ""
-    script_matches = re.findall(r"<script[^>]*>([\s\S]*?)</script>", code_str, re.IGNORECASE)
-    if script_matches:
-        js_code = "\n".join(script_matches)
-
-
-    if js_code.strip():
-        temp_js = PROJECT_ROOT / "scratch_syntax_check.js"
-        try:
-            with open(temp_js, "w", encoding="utf-8") as f:
-                f.write(js_code)
-            
-            node_cmd = ["node", "--check", str(temp_js)]
-            res = subprocess.run(node_cmd, capture_output=True, text=True, timeout=5)
-            if res.returncode == 0:
-                score += 15
-                passed.append("JavaScript 100% válido y libre de errores de sintaxis (+15)")
-            else:
-                err_lines = [l.strip() for l in res.stderr.splitlines() if "SyntaxError" in l or "^" in l]
-                err_summary = " | ".join(err_lines[:2]) if err_lines else res.stderr.strip()[:100]
-                failed.append(f"Error de sintaxis en JavaScript detectado por Node: {err_summary}")
-        except Exception:
-            if "function" in js_code and "{" in js_code:
-                score += 10
-                passed.append("Estructura JavaScript presente (+10)")
-        finally:
-            if temp_js.exists():
-                try: temp_js.unlink()
-                except Exception: pass
-    else:
-        failed.append("No se encontró bloque <script> con código JavaScript ejecutable.")
-
-
-    # 3. Canvas 2D y Renderizado (15 pts)
-    if "<canvas" in code_str and ("getContext('2d')" in code_str or 'getContext("2d")' in code_str):
-        score += 15
-        passed.append("Canvas 2D con contexto gráfico inicializado (+15)")
-    else:
-        failed.append("Falta elemento <canvas> o llamada a getContext('2d').")
-
-
-    # 4. Game Loop fluido y detección de bucle congelado (10 pts)
-    has_raf = "requestAnimationFrame" in code_str
-    has_interval = "setInterval" in code_str
-    if has_raf or has_interval:
-        # Detectar patrón de bucle congelado: comparar delta sin acumulador
-        has_accumulator = any(k in code_str for k in ["accumulator", "tickAccumulator", "+= delta", "+= dt", "+= (dt", "+= deltaTime", "acc +=", "Math.floor(delta /"])
-        checks_dt = any(k in code_str for k in ["dt >", "dt <", "dt >=", "dt <=", "delta >", "delta <", "delta >=", "delta <=", "deltaTime >", "deltaTime <", "deltaTime >=", "deltaTime <="])
-        if has_raf and not has_interval and checks_dt and not has_accumulator:
-            score += 3
-            passed.append("Estructura de Game Loop con requestAnimationFrame (+3)")
-            failed.append("BUG CRÍTICO DE BUCLE CONGELADO: Estás comparando delta time sin acumularlo entre frames (ej: 'lastTime = timestamp' en cada frame). En 60Hz delta es ~16ms, por lo que nunca alcanza el umbral de tick y la serpiente queda inmóvil. Solución: usa un acumulador de tiempo (accumulator += deltaTime; if (accumulator >= tickMs) { update(); accumulator = 0; }).")
-        else:
-            score += 10
-            passed.append("Bucle de juego (Game Loop) continuo y funcional (+10)")
-    else:
-        failed.append("Falta bucle de juego continuo (requestAnimationFrame o setInterval).")
-
-
-    # 5. Web Audio API sintetizada y desbloqueada (15 pts)
-    has_audio_ctx = "AudioContext" in code_str or "webkitAudioContext" in code_str
-    has_oscillator = "createOscillator" in code_str or "OscillatorNode" in code_str
-    has_resume = ".resume()" in code_str
-    if has_audio_ctx and has_oscillator and has_resume:
-        score += 15
-        passed.append("Web Audio API completa con sintetizador procedimental y .resume() en interacción (+15)")
-    elif has_audio_ctx and has_oscillator:
-        score += 10
-        passed.append("AudioContext y osciladores presentes (+10)")
-        failed.append("Audio bloqueado por política de autoplay: llama a audioCtx.resume() dentro del listener de click o inicio del juego para que suene en navegadores modernos.")
-    elif has_audio_ctx:
-        score += 6
-        passed.append("AudioContext inicializado pero faltan osciladores (+6)")
-        failed.append("Web Audio API incompleta: usa createOscillator() y createGain() para sintetizar sonidos al comer y morir.")
-    else:
-        failed.append("Falta Web Audio API: el juego debe sintetizar sonidos procedimentales sin archivos externos.")
-
-
-    # 6. Controles: Teclado + Touch D-Pad + Protección de giro (15 pts)
-    has_kbd = "keydown" in code_str or "ArrowUp" in code_str or "keyCode" in code_str or "key" in code_str
-    has_touch = "touchstart" in code_str or "pointerdown" in code_str or "dpad" in code_str.lower() or "touch" in code_str.lower()
-    has_flawed_math = "snake[0].x * newDir.x" in code_str or "head.x * newDir.x" in code_str
-    if has_kbd and has_touch and not has_flawed_math:
-        score += 15
-        passed.append("Controles duales completos: Teclado (WASD/Flechas) + D-Pad táctil móvil (+15)")
-    elif has_kbd and has_touch and has_flawed_math:
-        score += 10
-        passed.append("Controles duales presentes pero con bug de giro (+10)")
-        failed.append("Bug matemático en giro: Estás multiplicando la posición del cuerpo por la dirección ('head.x * newDir.x'), lo que bloquea el giro cuando x=0. Compara directamente vectores (ej: if (dx !== 0 && currentDx === -dx) return).")
-    elif has_kbd:
-        score += 8
-        passed.append("Controles de teclado implementados (+8)")
-        failed.append("Faltan controles táctiles: añade botones D-Pad en pantalla con eventos touchstart/touchend para móvil.")
-    else:
-        failed.append("Faltan controles de teclado y controles táctiles.")
-
-
-    # 7. LocalStorage High Score (10 pts)
-    if "localStorage" in code_str and ("setItem" in code_str or "getItem" in code_str):
-        score += 10
-        passed.append("Récord persistente (High Score) en localStorage (+10)")
-    else:
-        failed.append("Falta persistencia de récord: usa localStorage.getItem() y localStorage.setItem().")
-
-
-    # 8. Efectos visuales y ausencia de placeholders (5 pts)
-    if ("particle" in code_str.lower() or "particula" in code_str.lower() or "shake" in code_str.lower()):
-        score += 5
-        passed.append("Efectos visuales especiales (partículas / screen shake) (+5)")
-    else:
-        failed.append("Faltan efectos visuales: añade sistema de partículas al comer manzana o screen shake al morir.")
-
-
-    # 9. Verificación de interactividad de UI (Clicks desbloqueados)
-    if "pointer-events: none" in code_str:
-        if ("#overlay" in code_str or ".overlay" in code_str) and "pointer-events: auto" not in code_str:
-            score -= 10
-            failed.append("BUG DE UI BLOQUEADA: Tu overlay tiene 'pointer-events: none' y los botones no tienen 'pointer-events: auto', impidiendo que el usuario pueda hacer click en 'Iniciar Juego'.")
-
-
-    # 10. Verificación de ejecución runtime en Node con Mock DOM
-    if js_code:
-        mock_dom = """
-        global.window = global;
-        global.addEventListener = () => {};
-        global.removeEventListener = () => {};
-        global.innerHeight = 800;
-        global.innerWidth = 1200;
-        const mockElem = { addEventListener: ()=>{}, style: {}, classList: { add: ()=>{}, remove: ()=>{} }, textContent: '', innerText: '', getContext: () => ({ fillRect(){}, strokeRect(){}, clearRect(){}, beginPath(){}, moveTo(){}, lineTo(){}, arc(){}, fill(){}, stroke(){}, save(){}, restore(){}, translate(){}, scale(){}, createLinearGradient: ()=>({ addColorStop(){} }) }) };
-        global.document = {
-            getElementById: () => mockElem,
-            querySelector: () => mockElem,
-            querySelectorAll: () => [mockElem],
-            addEventListener: () => {}
-        };
-        global.localStorage = { getItem: () => '0', setItem: () => {} };
-        global.AudioContext = class { constructor(){ this.currentTime=0; this.destination={}; this.state='running'; } createOscillator() { return { connect(){}, start(){}, stop(){}, frequency:{setValueAtTime(){}} }; } createGain() { return { connect(){}, gain:{setValueAtTime(){}, exponentialRampToValueAtTime(){}} }; } };
-        global.webkitAudioContext = global.AudioContext;
-        global.performance = { now: () => Date.now() };
-        global.requestAnimationFrame = () => 1;
-        """
-        try:
-            runtime_res = subprocess.run(["node", "-e", mock_dom + "\n" + js_code], capture_output=True, text=True, timeout=5)
-            if runtime_res.returncode != 0 and ("ReferenceError" in runtime_res.stderr or "TypeError" in runtime_res.stderr):
-                err_line = [l.strip() for l in runtime_res.stderr.splitlines() if "Error:" in l]
-                err_msg = err_line[0] if err_line else "Error en ejecución de JavaScript"
-                score -= 15
-                failed.append(f"BUG RUNTIME JAVASCRIPT: {err_msg}. Asegúrate de que todas las variables y elementos del DOM estén definidos en el ámbito (scope) correcto.")
-        except Exception:
-            pass
-
-
-    score = max(0, min(score, 100))
-    details = passed + [f"PENDIENTE: {f}" for f in failed]
-    return score, details, passed, failed
+    """Run strict Node DOM + real headless Chrome/Edge CDP verification."""
+    return evaluate_snake_html(code_str, use_browser=True)
 
 
 def estimate_tokens(text):
@@ -978,14 +800,14 @@ def build_iteration_feedback(iteration, score, failed_items, previous_code):
     lines.extend([
         "",
         "INSTRUCCIONES OBLIGATORIAS PARA ESTA ITERACIÓN:",
-        "1. Revisa detenidamente el código que entregaste en la iteración previa.",
-        "2. Utiliza tu presupuesto de razonamiento (thinking budget) para diagnosticar la causa exacta de cada uno de los fallos listados arriba.",
+        "1. Tu código se prueba automáticamente en un NAVEGADOR REAL headless (Chrome/Edge) y en Node.js con DOM estricto.",
+        "2. Utiliza tu presupuesto de razonamiento (thinking budget) para diagnosticar la causa exacta de cada uno de los fallos reportados arriba (errores JS, IDs inexistentes, canvas vacío, overlay bloqueando clics o juego congelado).",
         "3. Soluciona cada fallo asegurando que:",
-        "   - Si hubo errores de sintaxis en JavaScript, queden 100% corregidos.",
+        "   - Si hubo errores de sintaxis, consola o referencia nula en DOM, queden 100% corregidos y todos los IDs existan en el HTML.",
+        "   - Al abrir la página se vea el juego listo para jugar (canvas dibujado o botón Start/Iniciar visible, no un overlay oculto ni bloques superpuestos) y al pulsar ArrowRight/ArrowDown la serpiente avance y choque mostrando GAME OVER.",
+        "   - Si faltaba Web Audio API o audioCtx.resume(), desbloquéalo dentro del click/tecla de inicio.",
         "   - Si faltaban controles táctiles, implementa el D-Pad virtual en pantalla con eventos touchstart/touchend.",
-        "   - Si faltaba Web Audio API, inicializa AudioContext con osciladores y gain nodes para comer manzana y morir.",
-        "   - La estética retro cyberpunk y el canvas 2D se mantengan limpios y fluidos.",
-        "4. Entrega el archivo HTML autocontenido completo y corregido dentro de un bloque ```html ... ```. Cero placeholders, cero código cortado.",
+        "4. Entrega el archivo HTML completo desde <!DOCTYPE html> hasta </html> dentro de un bloque ```html ... ```. Cero fragmentos parciales, cero placeholders.",
         "",
     ])
     return "\n".join(lines)
@@ -1255,8 +1077,8 @@ def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN
 
             if iteration < max_iterations:
                 feedback = build_iteration_feedback(iteration, score, failed, html_code)
-                # Conservar solo código limpio/acotado en el historial para evitar bloat de contexto
-                clean_hist_code = html_code if len(html_code) <= 12000 else html_code[:12000] + "\n<!-- ...truncado por longitud... -->"
+                # Conservar el HTML completo hasta 28k chars para evitar truncar </script> en iteraciones
+                clean_hist_code = html_code if len(html_code) <= 28000 else html_code[:28000] + "\n<!-- ...truncado por longitud... -->"
                 messages.append({"role": "assistant", "content": clean_hist_code or res.output[:6000]})
                 messages.append({"role": "user", "content": feedback})
                 print(c_blue(f"\n✦ Enviando reporte de fallos al modelo para la iteración {iteration + 1}..."))
@@ -1323,11 +1145,28 @@ def run_pi_agent_benchmark(model_path):
     model_safe_dir = RESULTS_DIR / split_base_stem(model_name)
     model_safe_dir.mkdir(parents=True, exist_ok=True)
 
+    verifier_shim = model_safe_dir / "verify_snake.py"
+    lib_dir_posix = str((PROJECT_ROOT / "lib").resolve()).replace("\\", "/")
+    verifier_shim.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {lib_dir_posix!r})\n"
+        "from snake_verifier import main\n"
+        "raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
 
     pi_prompt = (
-        "Eres un ingeniero senior de videojuegos web. Tu misión es crear snake.html en este directorio actual.\n"
-        "Requisitos: juego arcade retro Snake completo en Canvas 2D, Web Audio API sintetizada, localStorage high score, teclado y controles táctiles D-Pad.\n"
-        "Crea el archivo snake.html, inspecciónalo y asegúrate de que no tenga errores de sintaxis y esté 100% completo y funcional."
+        "Eres un ingeniero senior de videojuegos web trabajando en un harness TDD real.\n"
+        "Tu misión es crear `snake.html` en este directorio actual y verificarlo hasta obtener 100/100.\n"
+        "Requisitos del juego:\n"
+        "- HTML único autocontenido con Canvas 2D cyberpunk/neón, bucle fluido (requestAnimationFrame + delta accumulator o setInterval) a 10-14 FPS.\n"
+        "- Pantalla de inicio visible con botón Iniciar/Reiniciar clickeable (sin overlays ocultos ni bloqueando clics), pantalla GAME OVER al chocar y pausa.\n"
+        "- Controles por teclado (Flechas + WASD) y D-Pad táctil móvil (touchstart/touchend).\n"
+        "- Récord persistente en localStorage, partículas al comer, screen shake al morir y Web Audio API sintetizada con audioCtx.resume() en interacción.\n\n"
+        "FLUJO OBLIGATORIO:\n"
+        "1. Escribe `snake.html` completo (cero placeholders).\n"
+        "2. Ejecuta `python verify_snake.py snake.html` con tu herramienta bash. Ese script abre `snake.html` en Chrome/Edge headless real y Node DOM estricto para validar consola JS, IDs del DOM, píxeles de canvas, clic en Iniciar, pulsación ArrowRight/ArrowDown y transición a GAME OVER.\n"
+        "3. Si algún check dice [FAIL], lee la causa exacta, aplica parches quirúrgicos sobre `snake.html` (usando edit/read, NO reescribas todo a ciegas) y vuelve a ejecutar `python verify_snake.py snake.html` hasta lograr 100/100 y exit code 0."
     )
 
 
@@ -1340,13 +1179,18 @@ def run_pi_agent_benchmark(model_path):
     pi_cmd = ["pi", "-p", pi_prompt, "--thinking", "high", "--approve"]
 
 
-    print(c_green("\n✦ Lanzando agente Pi en la terminal...\n"))
+    print(c_green("\n✦ Lanzando agente Pi con verificador Chrome/DOM en vivo...\n"))
     try:
         subprocess.run(pi_cmd, cwd=str(model_safe_dir), env=env, shell=(sys.platform == "win32"))
     except Exception as e:
         print(c_red(f"Error ejecutando Pi: {e}"))
     finally:
         kill_server()
+        try:
+            if verifier_shim.exists():
+                verifier_shim.unlink()
+        except Exception:
+            pass
 
 
     t_total = time.time() - t0
@@ -1369,16 +1213,27 @@ def run_pi_agent_benchmark(model_path):
         print(c_red(f"   ❌ {f}"))
 
 
-    return {
+    bench_res = {
         "model": model_name,
-        "size_gb": model_path.stat().st_size / (1024**3),
+        "size_gb": round(get_split_group_size_bytes(model_path) / (1024**3), 2),
         "tokens": 0,
-        "time_s": t_total,
+        "time_s": round(t_total, 2),
         "speed": 0.0,
         "score": score,
+        "disqualified": False,
+        "disqualified_reason": "",
+        "passed_checks": passed,
+        "failed_checks": failed,
         "iterations": 1,
-        "out_file": str(out_file)
+        "out_file": str(out_file),
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+    try:
+        with open(model_safe_dir / "stats.json", "w", encoding="utf-8") as sf:
+            json.dump(bench_res, sf, indent=2)
+    except Exception:
+        pass
+    return bench_res
 
 
 def run_single_shot_benchmark(model_path):
