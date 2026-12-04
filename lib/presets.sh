@@ -17,11 +17,12 @@ PRESETS_DIR="$PROJECT_ROOT/presets"
 
 mkdir -p "$PRESETS_DIR"
 
-# Obtener nombre base del modelo (sin extensión .gguf)
+# Obtener nombre base del modelo (sin extensión .gguf ni sufijo -00001-of-0000N)
 get_model_stem() {
     local m="$1"
     local base=$(basename "$m")
-    echo "${base%.gguf}"
+    base="${base%.gguf}"
+    echo "$base" | sed -E 's/-[0-9]{5}-of-[0-9]{5}$//'
 }
 
 # Localizar archivo de preset correspondiente a un modelo
@@ -50,6 +51,8 @@ find_preset_file() {
         for f in "$PRESETS_DIR"/*Qwen3.5-4B*.conf; do match="$f"; break; done
     elif [[ "$stem" =~ Qwen3\.5-9B|qwen.*9b ]]; then
         for f in "$PRESETS_DIR"/*Qwen3.5-9B*.conf; do match="$f"; break; done
+    elif [[ "$stem" =~ Qwen4-35B|qwen4.*35b ]]; then
+        for f in "$PRESETS_DIR"/*Qwen4-35B*.conf; do match="$f"; break; done
     elif [[ "$stem" =~ Qwen3\.6-35B|qwen.*35b ]]; then
         for f in "$PRESETS_DIR"/*Qwen3.6-35B*.conf; do match="$f"; break; done
     elif [[ "$stem" =~ Qwen3\.8-27B|qwen.*27b ]]; then
@@ -62,6 +65,8 @@ find_preset_file() {
         for f in "$PRESETS_DIR"/*gemma-4-E2B*.conf; do match="$f"; break; done
     elif [[ "$stem" =~ Ling-3\.0|ling.*3 ]]; then
         for f in "$PRESETS_DIR"/*Ling-3.0*.conf; do match="$f"; break; done
+    elif [[ "$stem" =~ MiniCPM5|minicpm5 ]]; then
+        for f in "$PRESETS_DIR"/*MiniCPM5*.conf; do match="$f"; break; done
     elif [[ "$stem" =~ Ternary-Bonsai|bonsai ]]; then
         for f in "$PRESETS_DIR"/*Ternary-Bonsai*.conf; do match="$f"; break; done
     fi
@@ -109,6 +114,12 @@ load_preset_vars() {
     PRESET_MMPROJ=""
     PRESET_TOP_P=""
     PRESET_TOP_K=""
+    PRESET_MIN_P=""
+    PRESET_PRESENCE_PENALTY=""
+    PRESET_OVERRIDE_TENSOR=""
+    PRESET_LOAD_MODE=""
+    PRESET_LAZY_MODE=""
+    PRESET_MOE_CACHE_MIB=""
 
     if [[ -f "$preset_file" ]]; then
         # Sourced en subshell para no colisionar con el entorno principal si no se desea,
@@ -153,6 +164,12 @@ load_preset_vars() {
                 AI_MMPROJ)             PRESET_MMPROJ="$val" ;;
                 AI_TOP_P)              PRESET_TOP_P="$val" ;;
                 AI_TOP_K)              PRESET_TOP_K="$val" ;;
+                AI_MIN_P)              PRESET_MIN_P="$val" ;;
+                AI_PRESENCE_PENALTY)   PRESET_PRESENCE_PENALTY="$val" ;;
+                AI_OVERRIDE_TENSOR)    PRESET_OVERRIDE_TENSOR="$val" ;;
+                AI_LOAD_MODE)          PRESET_LOAD_MODE="$val" ;;
+                AI_LAZY_MODE)          PRESET_LAZY_MODE="$val" ;;
+                AI_MOE_CACHE_MIB)      PRESET_MOE_CACHE_MIB="$val" ;;
                 AI_ESTIMATED_TOKS)     PRESET_ESTIMATED_TOKS="$val" ;;
                 MODEL_REPO)            PRESET_MODEL_REPO="$val" ;;
             esac
@@ -382,6 +399,23 @@ apply_preset_to_env_file() {
             echo "AI_TOP_K=$PRESET_TOP_K" >> "$env_file"
         fi
     fi
+
+    for _pair in \
+        "AI_MIN_P:$PRESET_MIN_P" \
+        "AI_PRESENCE_PENALTY:$PRESET_PRESENCE_PENALTY" \
+        "AI_OVERRIDE_TENSOR:$PRESET_OVERRIDE_TENSOR" \
+        "AI_LOAD_MODE:$PRESET_LOAD_MODE" \
+        "AI_LAZY_MODE:$PRESET_LAZY_MODE" \
+        "AI_MOE_CACHE_MIB:$PRESET_MOE_CACHE_MIB"
+    do
+        local _k="${_pair%%:*}"
+        local _v="${_pair#*:}"
+        if grep -q "^${_k}=" "$env_file"; then
+            sed -i "s|^${_k}=.*|${_k}=${_v}|" "$env_file"
+        elif [[ -n "$_v" ]]; then
+            echo "${_k}=${_v}" >> "$env_file"
+        fi
+    done
 
     return 0
 }

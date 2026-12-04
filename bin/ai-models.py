@@ -22,6 +22,15 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT / "lib") not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / "lib"))
+from gguf_utils import (
+    get_split_group_size_bytes,
+    is_auxiliary_gguf,
+    is_secondary_split_gguf,
+    split_base_stem,
+)
+
 ENV_FILE = PROJECT_ROOT / ".env"
 
 CYAN = "\033[0;36m"
@@ -75,6 +84,9 @@ def get_model_recommendations(model_name: str, size_bytes: int):
     size_mb = size_bytes / (1024 * 1024)
     size_gb = size_mb / 1024
 
+    if "QWEN4" in model_name.upper():
+        return f"{size_gb:.2f}", "auto", "🟡 Qwen4 MoE + Engram en SSD/RAM (Fit Vulkan + CPU PLE)", "moe_a3b"
+
     if "35B-A3B" in model_name.upper() or "A3B" in model_name.upper():
         if "IQ2" in model_name.upper():
             return f"{size_gb:.2f}", 28, "🟡 MoE Híbrido GPU+RAM (~6.8GB VRAM + ~3.4GB RAM)", "moe_a3b"
@@ -108,20 +120,17 @@ def find_all_models(include_auxiliary: bool = False):
             continue
         for p in d.rglob("*.gguf"):
             if p.is_file():
-                p_lower = p.name.lower()
-                is_aux = p_lower.startswith("mtp-") or p_lower.startswith("dflash-") or "mmproj" in p_lower or "imatrix" in p_lower
-                if not include_auxiliary and is_aux:
+                if is_secondary_split_gguf(p.name):
+                    continue
+                if not include_auxiliary and is_auxiliary_gguf(p.name):
                     continue
                 if p.name not in seen:
-                    try:
-                        seen[p.name] = (p, p.stat().st_size)
-                    except Exception:
-                        seen[p.name] = (p, 0)
+                    seen[p.name] = (p, get_split_group_size_bytes(p))
     return seen
 
 
 def find_preset(model_name: str) -> dict:
-    stem = model_name[:-5] if model_name.endswith(".gguf") else model_name
+    stem = split_base_stem(model_name)
     presets_dir = PROJECT_ROOT / "presets"
     if not presets_dir.exists():
         return {}
@@ -140,7 +149,10 @@ def find_preset(model_name: str) -> dict:
         if not preset_file.exists():
             for f in candidates:
                 f_stem_l = f.stem.lower()
-                if "nemotron" in stem_l and "nemotron" in f_stem_l and ("q6" in stem_l and "q6" in f_stem_l or "q4" in stem_l and "q4" in f_stem_l):
+                if "qwen4-35b" in stem_l and "qwen4-35b" in f_stem_l:
+                    preset_file = f
+                    break
+                elif "nemotron" in stem_l and "nemotron" in f_stem_l and ("q6" in stem_l and "q6" in f_stem_l or "q4" in stem_l and "q4" in f_stem_l):
                     preset_file = f
                     break
                 elif "gemma-4-e4b" in stem_l and "gemma-4-e4b" in f_stem_l and ("q8" in stem_l and "q8" in f_stem_l or "q6" in stem_l and "q6" in f_stem_l or "turbo" in f_stem_l):
@@ -157,9 +169,21 @@ def find_preset(model_name: str) -> dict:
     return {}
 
 
+def find_installed_draft(draft_name: str, all_drafts: dict) -> str:
+    """Return exact installed draft filename if present in all_drafts (case-insensitive)."""
+    if not draft_name:
+        return ""
+    target = draft_name.lower()
+    for d in all_drafts:
+        if d.lower() == target:
+            return d
+    return ""
+
+
 def resolve_auto_draft(model_name: str, all_drafts: dict) -> tuple:
     """
-    Auto-asocia inteligentemente un modelo base con su modelo draft MTP o especulativo.
+    Auto-asocia inteligentemente un modelo base con su modelo draft MTP o especulativo
+    solo si el archivo borrador está descargado localmente.
     Retorna: (spec_type, draft_model_name, draft_tokens)
     """
     m_lower = model_name.lower()
@@ -170,7 +194,6 @@ def resolve_auto_draft(model_name: str, all_drafts: dict) -> tuple:
             d_l = d.lower()
             if "dflash" in d_l and ("nemotron" in d_l or "bolt" in d_l or "e4b" in d_l):
                 return "draft-mtp", d, "3"
-        return "draft-mtp", "dflash-NVIDIA-Nemotron-3.5-Bolt-E4B-Q8_0.gguf", "3"
 
     # 2. Gemma 4 E4B -> mtp-gemma-4-E4B-it
     if "gemma-4-e4b" in m_lower or "gemma-4-4b" in m_lower or "gemma-e4b" in m_lower:
@@ -178,7 +201,6 @@ def resolve_auto_draft(model_name: str, all_drafts: dict) -> tuple:
             d_l = d.lower()
             if "mtp" in d_l and "e4b" in d_l:
                 return "draft-mtp", d, "3"
-        return "draft-mtp", "mtp-gemma-4-E4B-it-Q4_0.gguf", "3"
 
     # 3. Gemma 4 E2B -> mtp-gemma-4-E2B-it
     if "gemma-4-e2b" in m_lower or "gemma-4-2b" in m_lower or "gemma-e2b" in m_lower:
@@ -186,17 +208,57 @@ def resolve_auto_draft(model_name: str, all_drafts: dict) -> tuple:
             d_l = d.lower()
             if "mtp" in d_l and "e2b" in d_l:
                 return "draft-mtp", d, "3"
-        return "draft-mtp", "mtp-gemma-4-E2B-it-Q4_0.gguf", "3"
 
     # 4. Qwen 3.5 9B -> Qwen 3.5 0.8B (Draft Model auxiliar)
-    if ("qwen3.5-9b" in m_lower or "qwen-3.5-9b" in m_lower) and not "0.8b" in m_lower:
+    if ("qwen3.5-9b" in m_lower or "qwen-3.5-9b" in m_lower) and "0.8b" not in m_lower:
         for d in all_drafts:
             d_l = d.lower()
-            if "0.8b" in d_l and not "mmproj" in d_l:
+            if "0.8b" in d_l and "mmproj" not in d_l:
                 return "draft-simple", d, "3"
-        return "draft-simple", "Qwen3.5-0.8B-UD-Q8_K_XL.gguf", "3"
 
     return "none", "", "3"
+
+
+def build_env_updates(
+    selected_model: str,
+    preset: dict,
+    gpu_layers: str,
+    ctx_size: str,
+    reasoning: str,
+    thinking_level: str,
+    max_tokens: str,
+    spec_type: str,
+    model_draft: str,
+    draft_n_max: str,
+    fit_mode: str,
+) -> dict:
+    """Build complete .env updates so switching models never leaves stale flags behind."""
+    updates = {
+        "MODEL_FILE": selected_model,
+        "MODEL_REPO": preset.get("MODEL_REPO", f"local/{selected_model}"),
+        "AI_GPU_LAYERS": gpu_layers,
+        "AI_CTX_SIZE": ctx_size,
+        "AI_REASONING": reasoning,
+        "AI_THINKING_LEVEL": thinking_level,
+        "AI_MAX_TOKENS": max_tokens,
+        "AI_SPEC_TYPE": spec_type,
+        "AI_MODEL_DRAFT": model_draft,
+        "AI_SPEC_DRAFT_N_MAX": draft_n_max,
+        "AI_FIT": fit_mode,
+        "AI_MIN_P": preset.get("AI_MIN_P", ""),
+        "AI_PRESENCE_PENALTY": preset.get("AI_PRESENCE_PENALTY", ""),
+        "AI_OVERRIDE_TENSOR": preset.get("AI_OVERRIDE_TENSOR", ""),
+        "AI_LOAD_MODE": preset.get("AI_LOAD_MODE", ""),
+        "AI_LAZY_MODE": preset.get("AI_LAZY_MODE", ""),
+        "AI_MOE_CACHE_MIB": preset.get("AI_MOE_CACHE_MIB", ""),
+    }
+    if preset.get("AI_TOP_P"):
+        updates["AI_TOP_P"] = preset["AI_TOP_P"]
+    if preset.get("AI_TOP_K"):
+        updates["AI_TOP_K"] = preset["AI_TOP_K"]
+    if preset.get("AI_TEMPERATURE"):
+        updates["AI_TEMPERATURE"] = preset["AI_TEMPERATURE"]
+    return updates
 
 
 def main():
@@ -247,15 +309,18 @@ def main():
         preset_draft = preset.get("AI_MODEL_DRAFT", "")
         auto_spec, auto_draft, _ = resolve_auto_draft(name, all_drafts)
         draft_tag = ""
-        if preset_draft or auto_draft:
-            effective_draft = preset_draft or auto_draft
-            short_draft = effective_draft.replace(".gguf", "")
+        effective_draft = preset_draft or auto_draft
+        installed_draft = find_installed_draft(effective_draft, all_drafts) if effective_draft else ""
+        if installed_draft:
+            short_draft = installed_draft.replace(".gguf", "")
             if "dflash" in short_draft.lower():
                 draft_tag = f" {CYAN}⚡ [DFlash MTP Auto]{NC}"
             elif "mtp" in short_draft.lower():
                 draft_tag = f" {CYAN}⚡ [MTP Auto]{NC}"
             else:
                 draft_tag = f" {MAGENTA}⚡ [Draft Auto]{NC}"
+        elif preset_draft:
+            draft_tag = f" {YELLOW}[Sin draft local]{NC}"
 
         name_display = name[:38]
         print(f"{BLUE}│{NC} {BOLD}{idx:2d}){NC} {name_display:<38} {size_gb_str:>5} GB{active_tag}{draft_tag}")
@@ -323,11 +388,28 @@ def main():
     final_model_draft = preset_model_draft or auto_draft
     final_draft_n = preset_draft_n_max or auto_draft_n
 
+    missing_draft_note = ""
+    if final_model_draft:
+        matched_draft = find_installed_draft(final_model_draft, all_drafts)
+        if matched_draft:
+            final_model_draft = matched_draft
+        else:
+            missing_draft_note = final_model_draft
+            final_spec_type = "none"
+            final_model_draft = ""
+
     # ==============================================================================
     # MODO INSTANTÁNEO (CERO FRICCIÓN - AUTO-ASOCIACIÓN SIN CONFIRMACIÓN REPETITIVA)
     # ==============================================================================
     if not tune_mode:
-        mtp_display = f"{final_model_draft} ({final_spec_type}, {final_draft_n} tokens)" if final_model_draft else "Desactivado"
+        if final_model_draft:
+            mtp_display = f"{final_model_draft} ({final_spec_type}, {final_draft_n} tokens)"
+        elif final_spec_type and final_spec_type != "none":
+            mtp_display = f"MTP Nativo ({final_spec_type}, {final_draft_n} tokens)"
+        elif missing_draft_note:
+            mtp_display = f"Desactivado (falta {missing_draft_note})"
+        else:
+            mtp_display = "Desactivado"
         
         print(f"\n{GREEN}╭──────────────────────────────────────────────────────────────╮{NC}")
         print(f"{GREEN}│{NC} {BOLD}⚡ MODELO Y ACELERACIÓN CONFIGURADOS AL INSTANTE{NC}              {GREEN}│{NC}")
@@ -341,22 +423,19 @@ def main():
         print(f"{GREEN}│{NC} ⚖️ {BOLD}Fit VRAM:{NC}     {preset_fit}")
         print(f"{GREEN}╰──────────────────────────────────────────────────────────────╯{NC}")
 
-        updates = {
-            "MODEL_FILE": selected_model,
-            "MODEL_REPO": preset.get("MODEL_REPO", f"local/{selected_model}"),
-            "AI_GPU_LAYERS": preset_layers,
-            "AI_CTX_SIZE": suggested_ctx,
-            "AI_REASONING": suggested_reasoning,
-            "AI_THINKING_LEVEL": suggested_thinking,
-            "AI_MAX_TOKENS": suggested_max,
-            "AI_SPEC_TYPE": final_spec_type,
-            "AI_MODEL_DRAFT": final_model_draft,
-            "AI_SPEC_DRAFT_N_MAX": final_draft_n,
-            "AI_FIT": preset_fit,
-        }
-        if preset_top_p: updates["AI_TOP_P"] = preset_top_p
-        if preset_top_k: updates["AI_TOP_K"] = preset_top_k
-        if preset_temp: updates["AI_TEMPERATURE"] = preset_temp
+        updates = build_env_updates(
+            selected_model=selected_model,
+            preset=preset,
+            gpu_layers=preset_layers,
+            ctx_size=suggested_ctx,
+            reasoning=suggested_reasoning,
+            thinking_level=suggested_thinking,
+            max_tokens=suggested_max,
+            spec_type=final_spec_type,
+            model_draft=final_model_draft,
+            draft_n_max=final_draft_n,
+            fit_mode=preset_fit,
+        )
 
         save_env_key(ENV_FILE, updates)
         print(f"{GREEN}✅ Guardado correctamente en .env{NC}")
@@ -496,22 +575,19 @@ def main():
 
     new_fit = "off" if fit_choice in ["s", "y", "si", "yes"] else ("on" if fit_choice in ["n", "no"] else preset_fit)
 
-    updates = {
-        "MODEL_FILE": selected_model,
-        "MODEL_REPO": preset.get("MODEL_REPO", f"local/{selected_model}"),
-        "AI_GPU_LAYERS": gpu_layers,
-        "AI_CTX_SIZE": new_ctx,
-        "AI_REASONING": new_reasoning,
-        "AI_THINKING_LEVEL": new_thinking,
-        "AI_MAX_TOKENS": new_max,
-        "AI_SPEC_TYPE": new_spec_type,
-        "AI_MODEL_DRAFT": new_model_draft,
-        "AI_SPEC_DRAFT_N_MAX": new_draft_n_max,
-        "AI_FIT": new_fit,
-    }
-    if preset_top_p: updates["AI_TOP_P"] = preset_top_p
-    if preset_top_k: updates["AI_TOP_K"] = preset_top_k
-    if preset_temp: updates["AI_TEMPERATURE"] = preset_temp
+    updates = build_env_updates(
+        selected_model=selected_model,
+        preset=preset,
+        gpu_layers=gpu_layers,
+        ctx_size=new_ctx,
+        reasoning=new_reasoning,
+        thinking_level=new_thinking,
+        max_tokens=new_max,
+        spec_type=new_spec_type,
+        model_draft=new_model_draft,
+        draft_n_max=new_draft_n_max,
+        fit_mode=new_fit,
+    )
 
     save_env_key(ENV_FILE, updates)
     print(f"\n{GREEN}✅ Configuración guardada en .env ({selected_model}){NC}")

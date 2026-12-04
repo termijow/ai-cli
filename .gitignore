@@ -26,8 +26,13 @@ frontend/.vite-temp/
 # Large Model files (store locally, not in git)
 models/*.gguf
 models/*/*.gguf
+models/*/*/*.gguf
+models/*/.cache/
 *.gguf
 *.part
+*.crdownload
+*.incomplete
+*.lock
 
 # Logs and runtime history
 *.log
@@ -54,5 +59,7 @@ Thumbs.db
 # Windows runtime binaries
 llama-bin/
 llama-bin-backup/
+llama-bin-backup*/
 llama-prism/
 *.dll
+*.exe

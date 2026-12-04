@@ -97,24 +97,37 @@ if defined AI_FIT (
 rem Speculative Decoding / MTP
 if defined AI_SPEC_TYPE (
     if not "!AI_SPEC_TYPE!"=="none" (
-        set "EXTRA_FLAGS=!EXTRA_FLAGS! --spec-type !AI_SPEC_TYPE!"
-        if defined AI_SPEC_DRAFT_N_MAX (
-            set "EXTRA_FLAGS=!EXTRA_FLAGS! --spec-draft-n-max !AI_SPEC_DRAFT_N_MAX!"
-        ) else (
-            set "EXTRA_FLAGS=!EXTRA_FLAGS! --spec-draft-n-max 3"
-        )
+        set "SPEC_READY=1"
+        set "DRAFT_PATH="
         if defined AI_MODEL_DRAFT (
-            set "DRAFT_PATH="
-            if exist "%AI_MODEL_DRAFT%" set "DRAFT_PATH=%AI_MODEL_DRAFT%"
-            if not defined DRAFT_PATH if exist "%PROJECT_ROOT%\models\%AI_MODEL_DRAFT%" set "DRAFT_PATH=%PROJECT_ROOT%\models\%AI_MODEL_DRAFT%"
+            if exist "!AI_MODEL_DRAFT!" set "DRAFT_PATH=!AI_MODEL_DRAFT!"
+            if not defined DRAFT_PATH if exist "%PROJECT_ROOT%\models\!AI_MODEL_DRAFT!" set "DRAFT_PATH=%PROJECT_ROOT%\models\!AI_MODEL_DRAFT!"
             if not defined DRAFT_PATH (
                 for /d %%D in ("%PROJECT_ROOT%\models\*") do (
-                    if not defined DRAFT_PATH if exist "%%D\%AI_MODEL_DRAFT%" set "DRAFT_PATH=%%D\%AI_MODEL_DRAFT%"
+                    if not defined DRAFT_PATH if exist "%%D\!AI_MODEL_DRAFT!" set "DRAFT_PATH=%%D\!AI_MODEL_DRAFT!"
                 )
             )
-            if not defined DRAFT_PATH if exist "%USERPROFILE%\models\%AI_MODEL_DRAFT%" set "DRAFT_PATH=%USERPROFILE%\models\%AI_MODEL_DRAFT%"
-            if not defined DRAFT_PATH set "DRAFT_PATH=%AI_MODEL_DRAFT%"
-            set "EXTRA_FLAGS=!EXTRA_FLAGS! --model-draft "!DRAFT_PATH!""
+            if not defined DRAFT_PATH if exist "%USERPROFILE%\models\!AI_MODEL_DRAFT!" set "DRAFT_PATH=%USERPROFILE%\models\!AI_MODEL_DRAFT!"
+            if not defined DRAFT_PATH (
+                for /d %%D in ("%USERPROFILE%\models\*") do (
+                    if not defined DRAFT_PATH if exist "%%D\!AI_MODEL_DRAFT!" set "DRAFT_PATH=%%D\!AI_MODEL_DRAFT!"
+                )
+            )
+            if not defined DRAFT_PATH (
+                echo [AI-SERVE] ADVERTENCIA: Draft model "!AI_MODEL_DRAFT!" no encontrado; iniciando sin speculative draft.
+                set "SPEC_READY=0"
+            )
+        )
+        if "!SPEC_READY!"=="1" (
+            set "EXTRA_FLAGS=!EXTRA_FLAGS! --spec-type !AI_SPEC_TYPE!"
+            if defined AI_SPEC_DRAFT_N_MAX (
+                set "EXTRA_FLAGS=!EXTRA_FLAGS! --spec-draft-n-max !AI_SPEC_DRAFT_N_MAX!"
+            ) else (
+                set "EXTRA_FLAGS=!EXTRA_FLAGS! --spec-draft-n-max 3"
+            )
+            if defined DRAFT_PATH (
+                set "EXTRA_FLAGS=!EXTRA_FLAGS! --model-draft "!DRAFT_PATH!""
+            )
         )
     )
 )
@@ -134,7 +147,7 @@ if defined AI_MMPROJ (
     set "EXTRA_FLAGS=!EXTRA_FLAGS! -mm "!MMPROJ_PATH!""
 )
 
-rem Parametros de muestreo
+rem Parametros de muestreo y Engram / carga
 if defined AI_TEMPERATURE (
     set "EXTRA_FLAGS=!EXTRA_FLAGS! --temp !AI_TEMPERATURE!"
 )
@@ -143,6 +156,24 @@ if defined AI_TOP_P (
 )
 if defined AI_TOP_K (
     set "EXTRA_FLAGS=!EXTRA_FLAGS! --top-k !AI_TOP_K!"
+)
+if defined AI_MIN_P (
+    set "EXTRA_FLAGS=!EXTRA_FLAGS! --min-p !AI_MIN_P!"
+)
+if defined AI_PRESENCE_PENALTY (
+    set "EXTRA_FLAGS=!EXTRA_FLAGS! --presence-penalty !AI_PRESENCE_PENALTY!"
+)
+if defined AI_OVERRIDE_TENSOR (
+    set "EXTRA_FLAGS=!EXTRA_FLAGS! -ot !AI_OVERRIDE_TENSOR!"
+)
+if defined AI_LOAD_MODE (
+    set "EXTRA_FLAGS=!EXTRA_FLAGS! --load-mode !AI_LOAD_MODE!"
+)
+if defined AI_LAZY_MODE (
+    set "EXTRA_FLAGS=!EXTRA_FLAGS! --lazy-mode !AI_LAZY_MODE!"
+)
+if defined AI_MOE_CACHE_MIB (
+    set "EXTRA_FLAGS=!EXTRA_FLAGS! --moe-cache-mib !AI_MOE_CACHE_MIB!"
 )
 
 rem Ejecutar llama-server

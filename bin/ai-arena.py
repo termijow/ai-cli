@@ -10,6 +10,8 @@ import re
 import urllib.request
 import urllib.error
 import subprocess
+from collections import Counter, deque
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -38,6 +40,15 @@ else:
 # Configuración y Rutas
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
+if str(PROJECT_ROOT / "lib") not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / "lib"))
+from gguf_utils import (
+    get_split_group_size_bytes,
+    is_auxiliary_gguf,
+    is_secondary_split_gguf,
+    split_base_stem,
+)
+
 MODELS_DIR = PROJECT_ROOT / "models"
 PRESETS_DIR = PROJECT_ROOT / "presets"
 RESULTS_DIR = PROJECT_ROOT / "benchmarks" / "arena"
@@ -78,6 +89,22 @@ LLAMA_PRISM = resolve_llama_bin(is_prism=True)
 STANDARD_THINKING_BUDGET = 8192
 STANDARD_MAX_TOKENS = 16384
 MAX_TEST_TOKEN_BUDGET = 100000
+MIN_ARENA_CTX_SIZE = 32768
+
+
+@dataclass
+class StreamResult:
+    """Resultado tipado y uniforme de una consulta en streaming."""
+    output: str | None
+    completion_tokens: int = 0
+    prompt_tokens: int = 0
+    tok_sec: float = 0.0
+    elapsed_s: float = 0.0
+    thought_tokens: int = 0
+    code_tokens: int = 0
+    loop_detected: bool = False
+    loop_reason: str = ""
+    error: str = ""
 
 
 BENCHMARK_PROMPT = """Eres un ingeniero de software senior y desarrollador experto en videojuegos web.
@@ -114,8 +141,7 @@ def c_bold(t): return colorize(t, "1")
 
 
 def is_draft_or_auxiliary(filename):
-    lower = filename.lower()
-    return any(x in lower for x in ["mmproj", "imatrix", "draft", "mtp", "dflash"])
+    return is_auxiliary_gguf(filename) or is_secondary_split_gguf(filename)
 
 
 def find_available_models():
@@ -141,7 +167,7 @@ USER_RATINGS_FILE = RESULTS_DIR / "user_ratings.json"
 
 
 def get_model_benchmark_info(model_path):
-    stem = model_path.stem
+    stem = split_base_stem(model_path.name)
     target_dir = RESULTS_DIR / stem
     if not target_dir.exists():
         for d in RESULTS_DIR.iterdir():
@@ -189,6 +215,8 @@ def get_model_benchmark_info(model_path):
             "iterations": stats.get("iterations"),
             "tokens": stats.get("tokens"),
             "time_s": stats.get("time_s"),
+            "disqualified": bool(stats.get("disqualified", False)),
+            "disqualified_reason": stats.get("disqualified_reason", ""),
             "stars": stars,
             "playable": playable,
             "user_review": user_review,
@@ -202,12 +230,44 @@ def get_model_benchmark_info(model_path):
     }
 
 
+_ACTIVE_LOG_HANDLE = None
+
+
 def kill_server():
+    global _ACTIVE_LOG_HANDLE
     if sys.platform == "win32":
         subprocess.run(["taskkill", "/F", "/IM", "llama-server.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         subprocess.run(["pkill", "-f", "llama-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if _ACTIVE_LOG_HANDLE is not None:
+        try:
+            _ACTIVE_LOG_HANDLE.close()
+        except Exception:
+            pass
+        _ACTIVE_LOG_HANDLE = None
     time.sleep(1)
+
+
+def extract_server_error_snippet(log_text, tail_lines=5):
+    """Extract error-level and root-cause failure lines before tail context."""
+    lines = [l.strip() for l in log_text.splitlines() if l.strip()]
+    if not lines:
+        return "Proceso terminado con código de error."
+    keywords = ("unknown model", "error loading", "failed to", "out of memory", "unsupported", "invalid ", "error:")
+    selected = []
+    seen = set()
+    for l in lines:
+        low = l.lower()
+        is_err_level = " E " in l or low.startswith("error")
+        if is_err_level or any(k in low for k in keywords):
+            if l not in seen:
+                selected.append(l)
+                seen.add(l)
+    for l in lines[-tail_lines:]:
+        if l not in seen:
+            selected.append(l)
+            seen.add(l)
+    return "\n   ".join(selected[:10])
 
 
 def wait_for_server(proc=None, port=1234, timeout=75):
@@ -219,9 +279,9 @@ def wait_for_server(proc=None, port=1234, timeout=75):
             err_snippet = "Proceso terminado con código de error."
             if log_file.exists():
                 try:
-                    lines = [l.strip() for l in log_file.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()]
-                    if lines:
-                        err_snippet = "\n   ".join(lines[-4:])
+                    err_snippet = extract_server_error_snippet(
+                        log_file.read_text(encoding="utf-8", errors="ignore")
+                    )
                 except Exception:
                     pass
             return False, f"El servidor falló al iniciar (código {proc.returncode}):\n   {err_snippet}"
@@ -238,7 +298,7 @@ def wait_for_server(proc=None, port=1234, timeout=75):
 
 
 def load_preset_for_model(model_name):
-    stem = model_name.replace(".gguf", "")
+    stem = split_base_stem(model_name)
     candidates = [
         PRESETS_DIR / f"{stem}.conf",
         PRESETS_DIR / f"{model_name}.conf"
@@ -247,25 +307,29 @@ def load_preset_for_model(model_name):
         if c.exists():
             return parse_preset_file(c)
     
-    if "gemma-4-26b" in stem.lower():
-        p = list(PRESETS_DIR.glob("*gemma-4-26B*.conf"))
-        if p: return parse_preset_file(p[0])
-    elif "gemma-4-e4b" in stem.lower():
-        p = list(PRESETS_DIR.glob("*gemma-4-E4B*.conf"))
-        if p: return parse_preset_file(p[0])
-    elif "ling-3" in stem.lower():
-        p = list(PRESETS_DIR.glob("*Ling-3.0*.conf"))
-        if p: return parse_preset_file(p[0])
-    elif "qwen3.6-35b" in stem.lower():
-        p = list(PRESETS_DIR.glob("*Qwen3.6-35B*.conf"))
-        if p: return parse_preset_file(p[0])
-    elif "qwen3.5-9b" in stem.lower():
-        p = list(PRESETS_DIR.glob("*Qwen3.5-9B*.conf"))
-        if p: return parse_preset_file(p[0])
-    elif "bonsai" in stem.lower() or "ternary" in stem.lower():
-        p = list(PRESETS_DIR.glob("*Ternary-Bonsai*.conf"))
-        if p: return parse_preset_file(p[0])
-
+    stem_l = stem.lower()
+    patterns = [
+        ("gemma-4-26b", "*gemma-4-26B*.conf"),
+        ("gemma-4-e4b", "*gemma-4-E4B*.conf"),
+        ("gemma-4-e2b", "*gemma-4-E2B*.conf"),
+        ("ling-3", "*Ling-3.0*.conf"),
+        ("minicpm5", "*MiniCPM5*.conf"),
+        ("minicpm", "*MiniCPM*.conf"),
+        ("qwen4-35b", "*Qwen4-35B*.conf"),
+        ("qwen4", "*Qwen4*.conf"),
+        ("qwen3.6-35b", "*Qwen3.6-35B*.conf"),
+        ("qwen3.5-9b", "*Qwen3.5-9B*.conf"),
+        ("qwen3.5-4b", "*Qwen3.5-4B*.conf"),
+        ("qwen3.5-0.8b", "*Qwen3.5-0.8B*.conf"),
+        ("nemotron", "*Nemotron*.conf"),
+        ("bonsai", "*Ternary-Bonsai*.conf"),
+        ("ternary", "*Ternary-Bonsai*.conf"),
+    ]
+    for needle, glob_pat in patterns:
+        if needle in stem_l:
+            p = sorted(PRESETS_DIR.glob(glob_pat))
+            if p:
+                return parse_preset_file(p[0])
 
     return {}
 
@@ -280,6 +344,27 @@ def parse_preset_file(path):
                 k, v = line.split("=", 1)
                 data[k.strip()] = v.strip().strip('"').strip("'")
     return data
+
+
+def find_draft_model_path(draft_name):
+    """Locate a draft GGUF model across workspace and user models directories."""
+    if not draft_name:
+        return None
+    direct = Path(draft_name)
+    if direct.is_file():
+        return direct
+    target_lower = draft_name.lower()
+    search_dirs = [MODELS_DIR]
+    home_models = Path.home() / "models"
+    if home_models.exists():
+        search_dirs.append(home_models)
+    for d in search_dirs:
+        if not d.exists():
+            continue
+        for f in d.rglob("*.gguf"):
+            if f.name.lower() == target_lower:
+                return f
+    return None
 
 
 def start_server_for_model(model_path):
@@ -305,10 +390,13 @@ def start_server_for_model(model_path):
         device_arg = ["--device", "Vulkan0"]
 
 
-    gpu_layers = preset.get("AI_GPU_LAYERS", "99")
-    ctx_size = preset.get("AI_CTX_SIZE", "24576")
+    gpu_layers = preset.get("AI_GPU_LAYERS", "auto")
+    raw_ctx = int(preset.get("AI_CTX_SIZE", str(MIN_ARENA_CTX_SIZE)))
+    ctx_size = str(max(MIN_ARENA_CTX_SIZE, raw_ctx))
+    preset["AI_CTX_SIZE"] = ctx_size
     cache_k = preset.get("AI_CACHE_TYPE_K", "q4_0")
     cache_v = preset.get("AI_CACHE_TYPE_V", "q4_0")
+    fit_val = preset.get("AI_FIT", "on" if str(gpu_layers).lower() == "auto" else "")
     mtp = preset.get("AI_MTP", "off")
     mtp_draft = preset.get("AI_MTP_DRAFT_MAX", "2")
 
@@ -329,6 +417,7 @@ def start_server_for_model(model_path):
         "--flash-attn", "auto",
         "--parallel", "1",
         "--cache-ram", "4096",
+        "--context-shift",
         "--cache-type-k", cache_k,
         "--cache-type-v", cache_v,
         "--alias", "localmodel",
@@ -337,6 +426,19 @@ def start_server_for_model(model_path):
         "--reasoning-format", "deepseek",
         "--predict", str(STANDARD_MAX_TOKENS)
     ]
+    if fit_val:
+        cmd.extend(["--fit", fit_val])
+        if fit_val.lower() == "on":
+            cmd.extend(["--fit-ctx", str(ctx_size)])
+
+    if preset.get("AI_LOAD_MODE"):
+        cmd.extend(["--load-mode", preset["AI_LOAD_MODE"]])
+    if preset.get("AI_LAZY_MODE"):
+        cmd.extend(["--lazy-mode", preset["AI_LAZY_MODE"]])
+    if preset.get("AI_OVERRIDE_TENSOR"):
+        cmd.extend(["-ot", preset["AI_OVERRIDE_TENSOR"]])
+    if preset.get("AI_MOE_CACHE_MIB"):
+        cmd.extend(["--moe-cache-mib", str(preset["AI_MOE_CACHE_MIB"])])
 
 
     spec_type = preset.get("AI_SPEC_TYPE", "")
@@ -358,28 +460,30 @@ def start_server_for_model(model_path):
 
 
     if spec_type and spec_type != "none":
-        cmd.extend(["--spec-type", spec_type, "--spec-draft-n-max", str(spec_draft_n_max)])
         if model_draft:
-            draft_found = None
-            for f in MODELS_DIR.rglob("*.gguf"):
-                if f.name.lower() == model_draft.lower():
-                    draft_found = f
-                    break
+            draft_found = find_draft_model_path(model_draft)
             if draft_found and draft_found.exists():
-                cmd.extend(["--model-draft", str(draft_found)])
+                cmd.extend([
+                    "--spec-type", spec_type,
+                    "--spec-draft-n-max", str(spec_draft_n_max),
+                    "--model-draft", str(draft_found),
+                ])
             else:
-                cmd.extend(["--model-draft", model_draft])
-    elif mtp.lower() == "on" and ("mtp" in name.lower() or "qwen3.6" in name.lower()):
+                print(c_yellow(f"⚠️ Draft model '{model_draft}' no encontrado localmente; iniciando sin speculative draft."))
+        else:
+            cmd.extend(["--spec-type", spec_type, "--spec-draft-n-max", str(spec_draft_n_max)])
+    elif mtp.lower() == "on" and ("mtp" in name.lower() or "qwen3.6" in name.lower() or "qwen4" in name.lower()):
         cmd.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", str(mtp_draft)])
 
 
+    global _ACTIVE_LOG_HANDLE
     log_file = PROJECT_ROOT / "llama-server.log"
-    log_f = open(log_file, "w", encoding="utf-8", errors="replace")
+    _ACTIVE_LOG_HANDLE = open(log_file, "w", encoding="utf-8", errors="replace")
 
 
     proc = subprocess.Popen(
         cmd,
-        stdout=log_f,
+        stdout=_ACTIVE_LOG_HANDLE,
         stderr=subprocess.STDOUT,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     )
@@ -387,12 +491,81 @@ def start_server_for_model(model_path):
 
     ok, msg = wait_for_server(proc=proc, port=1234, timeout=75)
     if not ok:
+        kill_server()
         return False, msg
     return True, preset
 
 
+class RepetitionGuard:
+    """Detecta bucles degenerativos en streaming para cortar modelos atascados."""
+
+    def __init__(self) -> None:
+        self._tail = ""
+        self._line_buf = ""
+        self._recent_lines: deque[str] = deque(maxlen=36)
+        self._line_counts: Counter[str] = Counter()
+        self.triggered = False
+        self.reason = ""
+
+    def feed(self, text: str) -> bool:
+        if self.triggered or not text:
+            return self.triggered
+        self._tail = (self._tail + text)[-2400:]
+
+        # 1. Bloque repetido consecutivo al final del stream (ej. reglas CSS o frases)
+        norm_tail = re.sub(r"\r\n?", "\n", self._tail)
+        norm_tail = re.sub(r"\n{2,}", "\n", norm_tail)
+        if len(norm_tail) >= 60 and norm_tail.count(norm_tail[-12:]) >= 5:
+            max_period = min(320, len(norm_tail) // 5)
+            for period in range(12, max_period + 1):
+                unit = norm_tail[-period:]
+                stripped = unit.strip()
+                if len(stripped) < 12 or len(set(stripped)) < 4:
+                    continue
+                if norm_tail.endswith(unit * 5):
+                    snippet = " ".join(stripped.splitlines())[:80]
+                    self.triggered = True
+                    self.reason = f"Bloque repetido 5+ veces seguidas: '{snippet}'"
+                    return True
+
+        # 2. Misma línea no trivial repetida en ventana reciente
+        self._line_buf += text.replace("\r\n", "\n")
+        if "\n" in self._line_buf:
+            parts = self._line_buf.split("\n")
+            self._line_buf = parts[-1]
+            for raw_line in parts[:-1]:
+                line = raw_line.strip()
+                if len(line) < 16 or len(set(line)) < 5:
+                    continue
+                if len(self._recent_lines) == self._recent_lines.maxlen:
+                    oldest = self._recent_lines.popleft()
+                    self._line_counts[oldest] -= 1
+                    if self._line_counts[oldest] <= 0:
+                        del self._line_counts[oldest]
+                self._recent_lines.append(line)
+                self._line_counts[line] += 1
+                if self._line_counts[line] >= 8:
+                    self.triggered = True
+                    self.reason = f"Línea repetida {self._line_counts[line]} veces seguidas: '{line[:80]}'"
+                    return True
+
+        # 3. Línea continua sin saltos (>4000 chars) en bucle
+        if len(self._line_buf) > 4000:
+            tail = self._line_buf[-1500:]
+            if tail.count(tail[-6:]) >= 6:
+                for period in range(6, 201):
+                    unit = tail[-period:]
+                    stripped = unit.strip()
+                    if len(stripped) >= 6 and len(set(stripped)) >= 3 and tail.endswith(unit * 6):
+                        self.triggered = True
+                        self.reason = f"Secuencia repetida sin saltos de línea: '{stripped[:60]}'"
+                        return True
+
+        return False
+
+
 class ArenaStreamer:
-    """Maneja el streaming en tiempo real en la consola distinguiendo razonamiento y código."""
+    """Maneja el streaming en tiempo real distinguiendo razonamiento, código y bucles."""
     def __init__(self):
         self.state = "idle"  # "idle", "thought", "code"
         self.accumulated_thought = []
@@ -401,43 +574,53 @@ class ArenaStreamer:
         self.completion_tokens = 0
         self.thought_token_count = 0
         self.code_token_count = 0
+        self.thought_guard = RepetitionGuard()
+        self.code_guard = RepetitionGuard()
+        self.loop_detected = False
+        self.loop_reason = ""
+        self.saw_reasoning_field = False
 
 
     def process_delta(self, delta):
-        thought = delta.get("reasoning_content") or delta.get("thought")
-        content = delta.get("content", "")
+        thought = delta.get("reasoning_content") or delta.get("thought") or ""
+        content = delta.get("content") or ""
 
-
-        # Unificar el texto entrante
-        incoming_text = ""
         if thought:
-            incoming_text = thought
-        elif content:
-            incoming_text = content
+            self.saw_reasoning_field = True
+            self.completion_tokens += 1
+            if self.state == "idle":
+                self.state = "thought"
+                print(f"\n\n{c_yellow('🧠 [Razonamiento / Thinking]:')}\n\033[0;33m", end="", flush=True)
+            self._write_thought(thought)
+            if self.loop_detected:
+                return
 
-
-        if not incoming_text:
+        if not content:
             return
 
+        if self.state == "thought" and self.saw_reasoning_field and not content.lstrip().startswith("<think>"):
+            self.state = "code"
+            print(f"\033[0m\n\n{c_green('💻 [Generando Código / Snake Game]:')}\n\033[0;32m", end="", flush=True)
 
         self.completion_tokens += 1
-        text = self.raw_buffer + incoming_text
+        text = self.raw_buffer + content
         self.raw_buffer = ""
 
-
-        while text:
+        while text and not self.loop_detected:
             if self.state != "code":
-                # Si estamos en idle, iniciar modo pensamiento
                 if self.state == "idle":
-                    self.state = "thought"
-                    print(f"\n\n{c_yellow('🧠 [Razonamiento / Thinking]:')}\n\033[0;33m", end="", flush=True)
+                    # Si el modelo no usa canal separado y abre con <think> o directo con HTML
+                    if text.lstrip().startswith("<think>"):
+                        self.state = "thought"
+                        print(f"\n\n{c_yellow('🧠 [Razonamiento / Thinking]:')}\n\033[0;33m", end="", flush=True)
+                    else:
+                        self.state = "code"
+                        print(f"\033[0m\n\n{c_green('💻 [Generando Código / Snake Game]:')}\n\033[0;32m", end="", flush=True)
+                        continue
 
-
-                # Comprobar si el texto contiene el cierre de pensamiento o el inicio del código
                 triggers = ["</think>", "</thought>", "```html", "```HTML", "```\n<!DOCTYPE", "<!DOCTYPE html>", "<!doctype html>", "<html"]
                 found_pos = -1
                 found_trigger = None
-
 
                 for trg in triggers:
                     p = text.find(trg)
@@ -445,44 +628,35 @@ class ArenaStreamer:
                         found_pos = p
                         found_trigger = trg
 
-
                 if found_pos != -1:
-                    # Encontrado trigger de transición a código
                     before = text[:found_pos]
                     if before:
                         self._write_thought(before)
-                    
-                    # Cambiar estado a código
                     self.state = "code"
                     print(f"\033[0m\n\n{c_green('💻 [Generando Código / Snake Game]:')}\n\033[0;32m", end="", flush=True)
-
-
-                    # Si el trigger fue </think> o </thought>, lo consumimos sin imprimirlo en el código
                     if found_trigger in ["</think>", "</thought>"]:
                         text = text[found_pos + len(found_trigger):]
                     else:
                         text = text[found_pos:]
                     continue
-                else:
-                    # Verificar si termina con un prefijo parcial de algún trigger
-                    prefixes = ("</thought", "</thoug", "</thou", "</tho", "</think", "</thin", "</thi", "</th", "</t", "</",
-                                "```html", "```htm", "```ht", "```h", "```", "`",
-                                "<!DOCTYPE html", "<!DOCTYPE", "<!DOC", "<!D", "<!",
-                                "<html", "<htm", "<ht", "<")
-                    matched_p = None
-                    for p in prefixes:
-                        if text.endswith(p):
-                            matched_p = p
-                            break
-                    if matched_p:
-                        self.raw_buffer = matched_p
-                        text = text[:-len(matched_p)]
-                    
-                    if text:
-                        self._write_thought(text)
-                        text = ""
+
+                prefixes = ("</thought", "</thoug", "</thou", "</tho", "</think", "</thin", "</thi", "</th", "</t", "</",
+                            "```html", "```htm", "```ht", "```h", "```", "`",
+                            "<!DOCTYPE html", "<!DOCTYPE", "<!DOC", "<!D", "<!",
+                            "<html", "<htm", "<ht", "<")
+                matched_p = None
+                for p in prefixes:
+                    if text.endswith(p):
+                        matched_p = p
+                        break
+                if matched_p:
+                    self.raw_buffer = matched_p
+                    text = text[:-len(matched_p)]
+
+                if text:
+                    self._write_thought(text)
+                    text = ""
             else:
-                # Ya estamos en modo código: todo el texto posterior va al código
                 self._write_code(text)
                 text = ""
 
@@ -493,6 +667,9 @@ class ArenaStreamer:
         self.thought_token_count += 1
         sys.stdout.write(text)
         sys.stdout.flush()
+        if self.thought_guard.feed(text):
+            self.loop_detected = True
+            self.loop_reason = f"[Thinking] {self.thought_guard.reason}"
 
 
     def _write_code(self, text):
@@ -501,10 +678,13 @@ class ArenaStreamer:
         self.code_token_count += 1
         sys.stdout.write(text)
         sys.stdout.flush()
+        if self.code_guard.feed(text):
+            self.loop_detected = True
+            self.loop_reason = f"[Código] {self.code_guard.reason}"
 
 
     def close(self):
-        if self.raw_buffer:
+        if self.raw_buffer and not self.loop_detected:
             if self.state == "thought":
                 self._write_thought(self.raw_buffer)
             else:
@@ -515,14 +695,30 @@ class ArenaStreamer:
 
 
 def extract_html_code(text):
-    if not text: return ""
-    match = re.search(r"```(?:html)?\s*(<!DOCTYPE html[\s\S]*?|<html[\s\S]*?)```", text, re.IGNORECASE)
+    """Extract HTML from fenced or raw blocks, handling truncated streams cleanly."""
+    if not text:
+        return ""
+    search_text = text
+    think_close = max(text.rfind("</think>"), text.rfind("</thought>"))
+    if think_close != -1:
+        after_think = text[think_close:].split(">", 1)[-1]
+        if "<html" in after_think.lower() or "<!doctype" in after_think.lower():
+            search_text = after_think
+
+    match = re.search(r"```(?:html)?\s*(<!DOCTYPE html[\s\S]*?|<html[\s\S]*?)```", search_text, re.IGNORECASE)
     if match:
         return match.group(1).strip()
-    html_match = re.search(r"(<!DOCTYPE html[\s\S]*?</html>|<html[\s\S]*?</html>)", text, re.IGNORECASE)
+    html_match = re.search(r"(<!DOCTYPE html[\s\S]*?</html>|<html[\s\S]*?</html>)", search_text, re.IGNORECASE)
     if html_match:
         return html_match.group(1).strip()
-    return text.strip()
+    # Handle outputs cut off at max_tokens before </html> or closing fence
+    unclosed_fence = re.search(r"```(?:html)?\s*(<!DOCTYPE html[\s\S]*|<html[\s\S]*)", search_text, re.IGNORECASE)
+    if unclosed_fence:
+        return unclosed_fence.group(1).strip()
+    unclosed_html = re.search(r"(<!DOCTYPE html[\s\S]*|<html[\s\S]*)", search_text, re.IGNORECASE)
+    if unclosed_html:
+        return unclosed_html.group(1).strip()
+    return search_text.strip()
 
 
 def evaluate_code_deep(code_str):
@@ -710,32 +906,37 @@ def evaluate_code_deep(code_str):
 
 
 def estimate_tokens(text):
-    return len(text) // 4
+    """Estimación conservadora (~2.4 chars/token) segura para HTML/CSS/JS denso."""
+    if not text:
+        return 0
+    return max(1, int(len(text) / 2.4))
 
 
-def check_and_compact_context(messages, max_ctx=24000):
+def check_and_compact_context(messages, max_ctx=MIN_ARENA_CTX_SIZE, reserve_tokens=6144, force=False):
     """
     Context Compaction: Compacta el historial de conversación cuando excede
     la ventana segura de contexto, conservando el prompt base, el último código y el reporte de fallos.
     """
     total_est = sum(estimate_tokens(m["content"]) for m in messages)
-    if total_est <= (max_ctx - 4000):
+    safe_limit = max(4096, max_ctx - reserve_tokens)
+    if not force and total_est <= safe_limit:
         return messages
 
-
-    print(c_yellow(f"\n⚡ [Context Compaction Activo]: El historial alcanzó ~{int(total_est)} tokens."))
+    print(c_yellow(f"\n⚡ [Context Compaction Activo]: El historial alcanzó ~{int(total_est)} tokens (límite seguro: {safe_limit})."))
     print(c_yellow(f"   Compactando turnos previos para proteger VRAM (8GB) y RAM (16GB)..."))
 
+    system_msg = messages[0]
+    initial_user = messages[1] if len(messages) > 1 else {"role": "user", "content": BENCHMARK_PROMPT}
 
     if len(messages) <= 3:
-        return messages
+        # Incluso con 3 mensajes, recortar el contenido antiguo si supera el límite
+        trimmed = [system_msg, initial_user]
+        for msg in messages[2:]:
+            trimmed.append({"role": msg["role"], "content": msg["content"][-6000:]})
+        return trimmed
 
-
-    system_msg = messages[0]
-    initial_user = messages[1]
     last_assistant = messages[-2] if messages[-2]["role"] == "assistant" else messages[-1]
     last_user_feedback = messages[-1] if messages[-1]["role"] == "user" else None
-
 
     summary_text = (
         "[RESUMEN DE COMPACTACIÓN DE ITERACIONES PREVIAS]:\n"
@@ -744,15 +945,13 @@ def check_and_compact_context(messages, max_ctx=24000):
         "Continúa trabajando sobre el último código entregado y las últimas observaciones de pruebas.\n"
     )
 
-
     new_messages = [
         system_msg,
         {"role": "user", "content": initial_user["content"]},
-        {"role": "assistant", "content": summary_text + "\nÚltimo código entregado:\n" + last_assistant["content"][-4000:]}
+        {"role": "assistant", "content": summary_text + "\nÚltimo código entregado (extracto):\n" + last_assistant["content"][-6000:]}
     ]
-    if last_user_feedback:
+    if last_user_feedback and last_user_feedback is not last_assistant:
         new_messages.append(last_user_feedback)
-
 
     new_est = sum(estimate_tokens(m["content"]) for m in new_messages)
     print(c_green(f"✓ Contexto reducido de ~{int(total_est)} a ~{int(new_est)} tokens. Espacio libre para nuevas iteraciones.\n"))
@@ -760,15 +959,22 @@ def check_and_compact_context(messages, max_ctx=24000):
 
 
 def build_iteration_feedback(iteration, score, failed_items, previous_code):
+    """Build TDD failure feedback prompt for the next arena iteration."""
     lines = [
         f"=== REPORTE DE EVALUACIÓN AUTOMÁTICA DEL HARNESS (ITERACIÓN {iteration}) ===",
         f"Puntuación alcanzada: {score}/100",
         "",
-        "FALLOS Y CARENCIAS DETECTADAS EN TU CÓDIGO:"
+        "FALLOS Y CARENCIAS DETECTADAS EN TU CÓDIGO:",
     ]
-    for idx, f in enumerate(failed_items, 1):
-        lines.append(f"{idx}. {f}")
-    
+    for idx, item in enumerate(failed_items, 1):
+        lines.append(f"{idx}. {item}")
+
+    if previous_code and "</html>" not in previous_code.lower():
+        lines.append(
+            f"{len(failed_items) + 1}. El archivo quedó truncado antes de cerrar </html>. "
+            "Mantén tu razonamiento conciso y escribe el HTML completo dentro del límite de salida."
+        )
+
     lines.extend([
         "",
         "INSTRUCCIONES OBLIGATORIAS PARA ESTA ITERACIÓN:",
@@ -780,21 +986,54 @@ def build_iteration_feedback(iteration, score, failed_items, previous_code):
         "   - Si faltaba Web Audio API, inicializa AudioContext con osciladores y gain nodes para comer manzana y morir.",
         "   - La estética retro cyberpunk y el canvas 2D se mantengan limpios y fluidos.",
         "4. Entrega el archivo HTML autocontenido completo y corregido dentro de un bloque ```html ... ```. Cero placeholders, cero código cortado.",
-        ""
+        "",
     ])
     return "\n".join(lines)
 
 
-def query_model_streaming(messages, port=1234, max_tokens=STANDARD_MAX_TOKENS):
+def _safe_float(val, default):
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val, default):
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def query_model_streaming(messages, port=1234, max_tokens=STANDARD_MAX_TOKENS, max_ctx=MIN_ARENA_CTX_SIZE, preset_info=None):
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    preset_info = preset_info if isinstance(preset_info, dict) else {}
+
+    est_prompt_tokens = sum(estimate_tokens(m["content"]) for m in messages)
+    safe_max_tokens = min(max_tokens, max(2048, max_ctx - est_prompt_tokens - 512))
+
+    temp = _safe_float(preset_info.get("AI_TEMPERATURE"), 0.6)
+    top_p = _safe_float(preset_info.get("AI_TOP_P"), 0.95)
+    top_k = _safe_int(preset_info.get("AI_TOP_K"), 40)
+    min_p = preset_info.get("AI_MIN_P")
+    repeat_penalty = _safe_float(preset_info.get("AI_REPEAT_PENALTY"), 1.1)
+    presence_penalty = _safe_float(preset_info.get("AI_PRESENCE_PENALTY"), 0.15)
+
     payload = {
         "model": "localmodel",
         "messages": messages,
-        "temperature": 0.2,
-        "max_tokens": max_tokens,
-        "stream": True
+        "temperature": temp,
+        "top_p": top_p,
+        "top_k": top_k,
+        "repeat_penalty": repeat_penalty,
+        "presence_penalty": presence_penalty,
+        "frequency_penalty": 0.1,
+        "max_tokens": safe_max_tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
     }
-
+    if min_p is not None and str(min_p).strip() != "":
+        payload["min_p"] = _safe_float(min_p, 0.01)
 
     req = urllib.request.Request(
         url,
@@ -802,55 +1041,81 @@ def query_model_streaming(messages, port=1234, max_tokens=STANDARD_MAX_TOKENS):
         headers={"Content-Type": "application/json"}
     )
 
-
     t0 = time.time()
-    first_token_time = None
     streamer = ArenaStreamer()
-
+    real_prompt_tokens = 0
+    real_completion_tokens = 0
 
     try:
         with urllib.request.urlopen(req, timeout=600) as resp:
             for raw_line in resp:
-                line = raw_line.decode("utf-8").strip()
-                if not line or not line.startswith("data: "): continue
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data: "):
+                    continue
                 data_str = line[6:]
-                if data_str == "[DONE]": break
+                if data_str == "[DONE]":
+                    break
                 try:
                     chunk = json.loads(data_str)
-                    choice = chunk.get("choices", [{}])[0]
-                    delta = choice.get("delta", {})
-                    
-                    if first_token_time is None and (delta.get("content") or delta.get("reasoning_content") or delta.get("thought")):
-                        first_token_time = time.time()
-
-
-                    streamer.process_delta(delta)
                 except Exception:
                     continue
 
+                usage = chunk.get("usage")
+                if isinstance(usage, dict):
+                    if usage.get("prompt_tokens"):
+                        real_prompt_tokens = int(usage["prompt_tokens"])
+                    if usage.get("completion_tokens"):
+                        real_completion_tokens = int(usage["completion_tokens"])
+
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta", {})
+                streamer.process_delta(delta)
+
+                if streamer.loop_detected:
+                    print(c_red(f"\n\n🚫 [BUCLE REPETITIVO DETECTADO]: {streamer.loop_reason}"))
+                    print(c_red("   Abortando generación en tiempo real para descalificar el modelo..."))
+                    break
 
         streamer.close()
 
-
+    except urllib.error.HTTPError as e:
+        streamer.close()
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        detail = f"HTTP {e.code}: {err_body[:300] or e.reason}"
+        print(c_red(f"\n❌ Error durante streaming: {detail}"))
+        return StreamResult(output=None, error=detail)
     except Exception as e:
         streamer.close()
-        print(c_red(f"\n❌ Error durante streaming: {e}"))
-        return None, 0, 0, 0.0, 0.0
-
+        detail = str(e)
+        print(c_red(f"\n❌ Error durante streaming: {detail}"))
+        return StreamResult(output=None, error=detail)
 
     t_total = time.time() - t0
-    ttft = (first_token_time - t0) if first_token_time else 0.0
-    completion_tokens = streamer.completion_tokens
+    completion_tokens = real_completion_tokens or streamer.completion_tokens
     tok_sec = completion_tokens / t_total if t_total > 0 else 0.0
-
 
     full_output = "".join(streamer.accumulated_content)
     if not full_output.strip() and streamer.accumulated_thought:
         full_output = "".join(streamer.accumulated_thought)
 
-
-    prompt_tokens = sum(len(m["content"]) for m in messages) // 4
-    return full_output, completion_tokens, prompt_tokens, tok_sec, t_total, streamer.thought_token_count, streamer.code_token_count
+    prompt_tokens = real_prompt_tokens or est_prompt_tokens
+    return StreamResult(
+        output=full_output,
+        completion_tokens=completion_tokens,
+        prompt_tokens=prompt_tokens,
+        tok_sec=tok_sec,
+        elapsed_s=t_total,
+        thought_tokens=streamer.thought_token_count,
+        code_tokens=streamer.code_token_count,
+        loop_detected=streamer.loop_detected,
+        loop_reason=streamer.loop_reason,
+    )
 
 
 def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET, max_iterations=4):
@@ -864,7 +1129,7 @@ def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN
     print(c_cyan(f"\n========================================================"))
     print(c_yellow(f"🚀 INICIANDO HARNESS LOOP ENGINEERING: {model_name}"))
     print(c_cyan(f"========================================================"))
-    print(f"📦 Tamaño: {model_path.stat().st_size / (1024**3):.2f} GB")
+    print(f"📦 Tamaño: {get_split_group_size_bytes(model_path) / (1024**3):.2f} GB")
     print(f"🧠 Thinking Budget: {STANDARD_THINKING_BUDGET} tokens / iteración")
     print(f"📤 Ventana Max Output: {STANDARD_MAX_TOKENS} tokens / iteración")
     print(f"🎯 Presupuesto Total de Sesión: {max_session_tokens:,} tokens")
@@ -878,27 +1143,26 @@ def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN
         return None
 
 
-    ctx_limit = int(preset_info.get("AI_CTX_SIZE", "24576")) if isinstance(preset_info, dict) else 24576
+    ctx_limit = max(MIN_ARENA_CTX_SIZE, int(preset_info.get("AI_CTX_SIZE", str(MIN_ARENA_CTX_SIZE)))) if isinstance(preset_info, dict) else MIN_ARENA_CTX_SIZE
 
-
-    model_safe_dir = RESULTS_DIR / model_name.replace(".gguf", "")
+    model_safe_dir = RESULTS_DIR / split_base_stem(model_name)
     model_safe_dir.mkdir(parents=True, exist_ok=True)
-
 
     messages = [
         {"role": "system", "content": "Eres un ingeniero de software senior y desarrollador experto en videojuegos web trabajando en un entorno TDD (Test-Driven Development). Genera código limpio, autocontenido y funcional sin texto conversacional superfluo."},
         {"role": "user", "content": BENCHMARK_PROMPT}
     ]
 
-
     total_session_tokens = 0
     iteration = 1
     best_score = 0
     best_code = ""
-    best_details = []
+    best_passed = []
+    best_failed = []
     total_time = 0.0
     speeds = []
-
+    disqualified = False
+    disqualified_reason = ""
 
     try:
         while iteration <= max_iterations and total_session_tokens < max_session_tokens:
@@ -907,36 +1171,61 @@ def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN
             print(f"📊 Presupuesto usado: {c_bold(f'{total_session_tokens:,}')} / {max_session_tokens:,} tokens (Restante: {max_session_tokens - total_session_tokens:,})")
             print(c_cyan(f"──────────────────────────────────────────────────────────"))
 
-
             messages = check_and_compact_context(messages, max_ctx=ctx_limit)
 
-
             print(c_cyan(f"✦ Generando y razonando en tiempo real (iteración {iteration}):"))
-            query_res = query_model_streaming(messages)
-            output_text, completion_tokens, prompt_tokens, speed, t_iter, th_cnt, cd_cnt = query_res
-            if output_text is None:
-                print(c_red("❌ Falló la consulta al modelo."))
+            res = query_model_streaming(messages, max_ctx=ctx_limit, preset_info=preset_info)
+            if res.output is None and "exceeds the available context size" in res.error.lower():
+                print(c_yellow("⚠️ El contexto excedió la ventana real; compactando de forma agresiva y reintentando..."))
+                messages = check_and_compact_context(messages, max_ctx=ctx_limit, force=True)
+                res = query_model_streaming(messages, max_ctx=ctx_limit, preset_info=preset_info)
+
+            if res.output is None:
+                print(c_red(f"❌ Falló la consulta al modelo: {res.error}"))
                 break
 
-
-            turn_tokens = prompt_tokens + completion_tokens
+            turn_tokens = res.prompt_tokens + res.completion_tokens
             total_session_tokens += turn_tokens
-            total_time += t_iter
-            if speed > 0: speeds.append(speed)
+            total_time += res.elapsed_s
+            if res.tok_sec > 0:
+                speeds.append(res.tok_sec)
 
+            if res.loop_detected:
+                disqualified = True
+                disqualified_reason = res.loop_reason
+                best_score = 0
+                best_passed = []
+                best_failed = [f"DESCALIFICADO: {disqualified_reason}"]
+                html_snippet = extract_html_code(res.output)[:12000]
+                iter_file = model_safe_dir / f"snake_iter_{iteration}.html"
+                iter_file.write_text(html_snippet, encoding="utf-8")
 
-            print(f"\n\n{c_green('✓ Generación completada:')} {completion_tokens} tokens (🧠 Pensamiento: {th_cnt} | 💻 Código: {cd_cnt}) | ⚡ {speed:.2f} tok/s")
+                disq_html = (
+                    "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Modelo Descalificado</title></head>"
+                    "<body style='background:#0f172a;color:#f87171;font-family:sans-serif;padding:2rem'>"
+                    f"<h1>🚫 MODELO DESCALIFICADO: {model_name}</h1>"
+                    f"<p><strong>Motivo:</strong> {disqualified_reason}</p>"
+                    f"<p><strong>Iteración:</strong> {iteration}/{max_iterations}</p>"
+                    "</body></html>"
+                )
+                (model_safe_dir / "snake.html").write_text(disq_html, encoding="utf-8")
 
+                print(c_red(f"\n══════════════════════════════════════════════════════════"))
+                print(c_red(f"🚫 MODELO DESCALIFICADO EN ITERACIÓN {iteration}"))
+                print(c_red(f"   Motivo: {disqualified_reason}"))
+                print(c_red(f"   Puntuación anulada: 0/100 (no continúa al resto de iteraciones)"))
+                print(c_red(f"══════════════════════════════════════════════════════════"))
+                break
 
-            html_code = extract_html_code(output_text)
-            
+            print(f"\n\n{c_green('✓ Generación completada:')} {res.completion_tokens} tokens (🧠 Pensamiento: {res.thought_tokens} | 💻 Código: {res.code_tokens}) | ⚡ {res.tok_sec:.2f} tok/s")
+
+            html_code = extract_html_code(res.output)
+
             iter_file = model_safe_dir / f"snake_iter_{iteration}.html"
             with open(iter_file, "w", encoding="utf-8") as f:
                 f.write(html_code)
 
-
             score, details, passed, failed = evaluate_code_deep(html_code)
-
 
             print(f"\n\n{c_cyan('══════════════════════════════════════════════════════════')}")
             print(f"📊 {c_yellow(f'DIAGNÓSTICO AUTOMÁTICO DE ITERACIÓN {iteration}')}: Puntuación {c_bold(f'{score}/100')}")
@@ -946,58 +1235,60 @@ def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN
             for f in failed:
                 print(c_red(f"   ❌ {f}"))
 
-
-            if score > best_score:
+            if score >= best_score and html_code:
                 best_score = score
                 best_code = html_code
-                best_details = details
+                best_passed = passed
+                best_failed = failed
                 final_file = model_safe_dir / "snake.html"
                 with open(final_file, "w", encoding="utf-8") as f:
                     f.write(best_code)
-
 
             if score == 100:
                 print(c_green(f"\n🎉 ¡PERFECCIÓN ALCANZADA EN ITERACIÓN {iteration}! (100/100 pts)"))
                 print(c_green("El modelo satisfizo absolutamente todos los requerimientos y pasó las pruebas sin errores."))
                 break
 
-
             if total_session_tokens >= max_session_tokens:
                 print(c_yellow(f"\n⚠️ Presupuesto total de {max_session_tokens:,} tokens alcanzado. Finalizando ciclo TDD."))
                 break
 
-
             if iteration < max_iterations:
                 feedback = build_iteration_feedback(iteration, score, failed, html_code)
-                messages.append({"role": "assistant", "content": output_text})
+                # Conservar solo código limpio/acotado en el historial para evitar bloat de contexto
+                clean_hist_code = html_code if len(html_code) <= 12000 else html_code[:12000] + "\n<!-- ...truncado por longitud... -->"
+                messages.append({"role": "assistant", "content": clean_hist_code or res.output[:6000]})
                 messages.append({"role": "user", "content": feedback})
                 print(c_blue(f"\n✦ Enviando reporte de fallos al modelo para la iteración {iteration + 1}..."))
 
-
             iteration += 1
-
 
     finally:
         kill_server()
 
-
     avg_speed = sum(speeds) / len(speeds) if speeds else 0.0
     final_out = model_safe_dir / "snake.html"
 
-
-    print(c_green(f"\n✓ Torneo finalizado para {model_name}."))
-    print(f"🏆 Puntuación Final: {c_yellow(f'{best_score}/100')}")
-    print(f"💾 Mejor versión guardada en: {c_cyan(str(final_out))}")
+    if disqualified:
+        print(c_red(f"\n🚫 Torneo terminado para {model_name}: DESCALIFICADO (0/100)"))
+        print(c_red(f"   Motivo: {disqualified_reason}"))
+    else:
+        print(c_green(f"\n✓ Torneo finalizado para {model_name}."))
+        print(f"🏆 Puntuación Final: {c_yellow(f'{best_score}/100')}")
+    print(f"💾 Archivo guardado en: {c_cyan(str(final_out))}")
     print(f"📊 Tokens totales consumidos: {total_session_tokens:,} | Velocidad promedio: {avg_speed:.2f} tok/s")
-
 
     bench_res = {
         "model": model_name,
-        "size_gb": round(model_path.stat().st_size / (1024**3), 2),
+        "size_gb": round(get_split_group_size_bytes(model_path) / (1024**3), 2),
         "tokens": total_session_tokens,
         "time_s": round(total_time, 2),
         "speed": round(avg_speed, 2),
-        "score": best_score,
+        "score": 0 if disqualified else best_score,
+        "disqualified": disqualified,
+        "disqualified_reason": disqualified_reason,
+        "passed_checks": best_passed,
+        "failed_checks": best_failed,
         "iterations": min(iteration, max_iterations),
         "out_file": str(final_out),
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
@@ -1016,7 +1307,7 @@ def run_pi_agent_benchmark(model_path):
     print(c_cyan(f"\n========================================================"))
     print(c_yellow(f"🚀 INICIANDO PI CODING AGENT HARNESS: {model_name}"))
     print(c_cyan(f"========================================================"))
-    print(f"📦 Tamaño: {model_path.stat().st_size / (1024**3):.2f} GB")
+    print(f"📦 Tamaño: {get_split_group_size_bytes(model_path) / (1024**3):.2f} GB")
     print(f"🧠 Pi Thinking Budget: High (8,192 tokens)")
     print(f"🥧 Compaction: Activa (reserveTokens=16k, keepRecent=20k)")
     print(f"🎯 Presupuesto de Sesión: {MAX_TEST_TOKEN_BUDGET:,} tokens")
@@ -1029,7 +1320,7 @@ def run_pi_agent_benchmark(model_path):
         return None
 
 
-    model_safe_dir = RESULTS_DIR / model_name.replace(".gguf", "")
+    model_safe_dir = RESULTS_DIR / split_base_stem(model_name)
     model_safe_dir.mkdir(parents=True, exist_ok=True)
 
 
@@ -1097,7 +1388,7 @@ def run_single_shot_benchmark(model_path):
 
 def print_and_save_leaderboard(results):
     if not results: return
-    results.sort(key=lambda x: (x["score"], x.get("speed", 0)), reverse=True)
+    results.sort(key=lambda x: (not x.get("disqualified", False), x["score"], x.get("speed", 0)), reverse=True)
 
 
     header = f"\n{c_blue('╔════════════════════════════════════════════════════════════════════════════════════════════════╗')}\n"
@@ -1106,14 +1397,14 @@ def print_and_save_leaderboard(results):
     print(header, end="")
 
 
-    print(f"{'Pos':<4} | {'Modelo':<30} | {'Calidad':<8} | {'Iter':<5} | {'Tokens':<9} | {'Velocidad':<11} | {'Tiempo':<8}")
-    print("-" * 96)
+    print(f"{'Pos':<4} | {'Modelo':<30} | {'Calidad':<14} | {'Iter':<5} | {'Tokens':<9} | {'Velocidad':<11} | {'Tiempo':<8}")
+    print("-" * 102)
 
 
     md_lines = [
         "# 🏆 Leaderboard Arena de Modelos Locales (Loop Engineering Harness)",
         "",
-        "| Pos | Modelo | Puntuación | Iteraciones | Tokens Sesión | Velocidad Media | Tiempo Total | Archivo Generado |",
+        "| Pos | Modelo | Estado / Puntuación | Iteraciones | Tokens Sesión | Velocidad Media | Tiempo Total | Archivo Generado |",
         "|:---:|:---|:---:|:---:|:---:|:---:|:---:|:---|"
     ]
 
@@ -1122,16 +1413,20 @@ def print_and_save_leaderboard(results):
         m_short = r["model"][:28]
         speed_str = f"{r.get('speed', 0):.2f} t/s" if r.get('speed', 0) > 0 else "N/A"
         time_str = f"{r['time_s']:.1f} s"
-        score_str = f"{r['score']}/100"
+        is_disq = bool(r.get("disqualified", False))
+        score_str = "DESCALIF (0)" if is_disq else f"{r['score']}/100"
+        padded_score = f"{score_str:<14}"
+        score_colored = c_red(padded_score) if is_disq else c_yellow(padded_score)
         iters_str = str(r.get("iterations", 1))
         tokens_str = f"{r.get('tokens', 0):,}"
 
 
-        print(f"{idx:<4} | {m_short:<30} | {c_yellow(score_str):<16} | {iters_str:<5} | {tokens_str:<9} | {c_green(speed_str):<20} | {time_str:<8}")
+        print(f"{idx:<4} | {m_short:<30} | {score_colored} | {iters_str:<5} | {tokens_str:<9} | {c_green(f'{speed_str:<11}')} | {time_str:<8}")
 
 
         rel_path = f"benchmarks/arena/{Path(r['out_file']).parent.name}/snake.html"
-        md_lines.append(f"| {idx} | **{r['model']}** | **{score_str}** | {iters_str} | {tokens_str} | {speed_str} | {time_str} | [{Path(r['out_file']).name}]({rel_path}) |")
+        md_score = f"🚫 **DESCALIFICADO (0/100)** — {r.get('disqualified_reason', 'Bucle repetitivo')}" if is_disq else f"**{r['score']}/100**"
+        md_lines.append(f"| {idx} | **{r['model']}** | {md_score} | {iters_str} | {tokens_str} | {speed_str} | {time_str} | [{Path(r['out_file']).name}]({rel_path}) |")
 
 
     print(c_blue("╚════════════════════════════════════════════════════════════════════════════════════════════════╝\n"))
@@ -1206,16 +1501,21 @@ def main():
         print(f"\n{c_green(f'🏆 MODELOS CON BENCHMARK ({len(models_with_bench)} completados):')}")
         if models_with_bench:
             for idx, (m, info) in enumerate(models_with_bench, 1):
-                sz = m.stat().st_size / (1024**3)
+                sz = get_split_group_size_bytes(m) / (1024**3)
                 score_val = info.get("score")
-                score_str = f"Score: {c_yellow(str(score_val) + '/100')}" if score_val is not None else "✓ Evaluado"
+                if info.get("disqualified"):
+                    score_str = c_red("🚫 DESCALIFICADO (0/100)")
+                else:
+                    score_str = f"Score: {c_yellow(str(score_val) + '/100')}" if score_val is not None else "✓ Evaluado"
                 speed_str = f" | {info['speed']:.1f} t/s" if info.get("speed") else ""
                 
                 stars = info.get("stars", 0)
                 stars_str = f" | {c_yellow('⭐'*stars + '☆'*(5-stars))}" if stars > 0 else ""
                 
                 playable = info.get("playable")
-                if playable is True:
+                if info.get("disqualified"):
+                    status_str = ""
+                elif playable is True:
                     status_str = f" | {c_green('✓ Jugable')}"
                 elif playable is False:
                     status_str = f" | {c_red('❌ Roto')}"
@@ -1232,7 +1532,7 @@ def main():
         print(f"\n{c_yellow(f'⏳ MODELOS SIN BENCHMARK ({len(models_without_bench)} pendientes):')}")
         if models_without_bench:
             for idx, (m, info) in enumerate(models_without_bench, offset + 1):
-                sz = m.stat().st_size / (1024**3)
+                sz = get_split_group_size_bytes(m) / (1024**3)
                 print(f"  {idx:2d}) {c_bold(m.name)} ({sz:.2f} GB) -> {c_red('⏳ Pendiente')}")
         else:
             print(c_green("  ✓ ¡Todos los modelos ya tienen benchmark!"))

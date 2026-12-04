@@ -274,7 +274,8 @@ DRAFT_PATH=""
 if [[ -n "$MODEL_DRAFT" ]]; then
     DRAFT_PATH=$(find_model "$MODEL_DRAFT")
     if [[ -z "$DRAFT_PATH" ]]; then
-        echo -e "\033[0;33m⚠️ ADVERTENCIA: No se encontró el modelo draft '$MODEL_DRAFT'\033[0m"
+        echo -e "\033[0;33m⚠️ ADVERTENCIA: No se encontró el modelo draft '$MODEL_DRAFT'; iniciando sin speculative draft.\033[0m"
+        SPEC_TYPE="none"
     fi
 fi
 
@@ -291,6 +292,12 @@ fi
 TEMP_VAL="${AI_TEMPERATURE:-${PRESET_TEMPERATURE:-}}"
 TOP_P_VAL="${AI_TOP_P:-${PRESET_TOP_P:-}}"
 TOP_K_VAL="${AI_TOP_K:-${PRESET_TOP_K:-}}"
+MIN_P_VAL="${AI_MIN_P:-${PRESET_MIN_P:-}}"
+PRESENCE_PENALTY_VAL="${AI_PRESENCE_PENALTY:-${PRESET_PRESENCE_PENALTY:-}}"
+OVERRIDE_TENSOR_VAL="${AI_OVERRIDE_TENSOR:-${PRESET_OVERRIDE_TENSOR:-}}"
+LOAD_MODE_VAL="${AI_LOAD_MODE:-${PRESET_LOAD_MODE:-}}"
+LAZY_MODE_VAL="${AI_LAZY_MODE:-${PRESET_LAZY_MODE:-}}"
+MOE_CACHE_MIB_VAL="${AI_MOE_CACHE_MIB:-${PRESET_MOE_CACHE_MIB:-}}"
 
 # 7. Interfaz visual de inicio
 echo -e "\033[0;34m╭──────────────────────────────────────────────────────────╮\033[0m"
@@ -345,11 +352,10 @@ EXTRA_FLAGS=(
 )
 
 if [[ "$SPEC_TYPE" != "none" ]]; then
-    EXTRA_FLAGS+=(--spec-type "$SPEC_TYPE" --spec-draft-n-max "$SPEC_DRAFT_N_MAX")
     if [[ -n "$DRAFT_PATH" ]]; then
-        EXTRA_FLAGS+=(--model-draft "$DRAFT_PATH")
-    elif [[ -n "$MODEL_DRAFT" ]]; then
-        EXTRA_FLAGS+=(--model-draft "$MODEL_DRAFT")
+        EXTRA_FLAGS+=(--spec-type "$SPEC_TYPE" --spec-draft-n-max "$SPEC_DRAFT_N_MAX" --model-draft "$DRAFT_PATH")
+    elif [[ -z "$MODEL_DRAFT" ]]; then
+        EXTRA_FLAGS+=(--spec-type "$SPEC_TYPE" --spec-draft-n-max "$SPEC_DRAFT_N_MAX")
     fi
 fi
 
@@ -373,6 +379,30 @@ fi
 
 if [[ -n "$TOP_K_VAL" ]]; then
     EXTRA_FLAGS+=(--top-k "$TOP_K_VAL")
+fi
+
+if [[ -n "$MIN_P_VAL" ]]; then
+    EXTRA_FLAGS+=(--min-p "$MIN_P_VAL")
+fi
+
+if [[ -n "$PRESENCE_PENALTY_VAL" ]]; then
+    EXTRA_FLAGS+=(--presence-penalty "$PRESENCE_PENALTY_VAL")
+fi
+
+if [[ -n "$OVERRIDE_TENSOR_VAL" ]]; then
+    EXTRA_FLAGS+=(-ot "$OVERRIDE_TENSOR_VAL")
+fi
+
+if [[ -n "$LOAD_MODE_VAL" ]]; then
+    EXTRA_FLAGS+=(--load-mode "$LOAD_MODE_VAL")
+fi
+
+if [[ -n "$LAZY_MODE_VAL" ]]; then
+    EXTRA_FLAGS+=(--lazy-mode "$LAZY_MODE_VAL")
+fi
+
+if [[ -n "$MOE_CACHE_MIB_VAL" ]]; then
+    EXTRA_FLAGS+=(--moe-cache-mib "$MOE_CACHE_MIB_VAL")
 fi
 
 # 8. Verificación previa de ejecución y compatibilidad

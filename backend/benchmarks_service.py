@@ -1,48 +1,36 @@
+import sys
 import time
 import os
-
 import json
-
 from pathlib import Path
-
 from typing import List, Dict, Any, Optional
 
-
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT / "lib") not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / "lib"))
+from gguf_utils import (
+    get_split_group_size_bytes,
+    is_auxiliary_gguf,
+    is_secondary_split_gguf,
+    split_base_stem,
+)
 
 ARENA_DIR = PROJECT_ROOT / "benchmarks" / "arena"
-
 MODELS_DIR = PROJECT_ROOT / "models"
 
 
-
 def find_installed_models():
-
     found = []
-
     seen = set()
-
     if not MODELS_DIR.exists():
-
         return found
-
     for f in MODELS_DIR.rglob("*.gguf"):
-
-        n_lower = f.name.lower()
-
-        if any(x in n_lower for x in ["mmproj", "imatrix", "draft", "mtp", "dflash"]):
-
+        if is_auxiliary_gguf(f.name) or is_secondary_split_gguf(f.name):
             continue
-
         if f.name in seen:
-
             continue
-
         seen.add(f.name)
-
         found.append(f)
-
     return sorted(found, key=lambda x: x.name)
 
 USER_RATINGS_FILE = ARENA_DIR / "user_ratings.json"
@@ -335,11 +323,22 @@ def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str =
                     break
 
         score = stats.get("score", 100)
+        is_disqualified = bool(stats.get("disqualified", False))
+        disqualified_reason = stats.get("disqualified_reason", "")
         speed = float(stats.get("speed", 0.0))
         time_s = float(stats.get("time_s", 0.0))
         tokens = int(stats.get("tokens", 0))
 
-        if matched_rating:
+        if is_disqualified:
+            score = 0
+            stars = 1
+            user_rank = "🚫 Descalificado"
+            user_rating = 0.0
+            rating_str = "DESCALIFICADO"
+            user_review = f"Descalificado automáticamente: {disqualified_reason or 'bucle repetitivo en generación'}."
+            badge_class = "badge-rose"
+            is_playable = False
+        elif matched_rating:
             stars = int(matched_rating.get("stars", round(matched_rating.get("user_rating", 6.0) / 2)))
             stars = max(1, min(5, stars))
             user_rank = matched_rating.get("user_rank", "Evaluado")
@@ -349,7 +348,7 @@ def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str =
             badge_class = matched_rating.get("badge_class", "badge-cyan")
             is_playable = bool(matched_rating.get("playable", stars >= 3))
         else:
-            stars = max(1, min(5, round(score / 20))) if score else 3
+            stars = max(1, min(5, round(score / 20))) if score is not None else 3
             user_rank = "Evaluado"
             user_rating = float(stars * 2)
             rating_str = f"{stars}/5"
@@ -366,6 +365,8 @@ def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str =
             "id": folder.name,
             "model": folder.name,
             "score": score,
+            "disqualified": is_disqualified,
+            "disqualified_reason": disqualified_reason,
             "stars": stars,
             "speed_tps": speed,
             "time_sec": time_s,
@@ -373,7 +374,7 @@ def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str =
             "iterations": iterations,
             "has_preview": True,
             "has_benchmark": True,
-            "status": "completed",
+            "status": "disqualified" if is_disqualified else "completed",
             "file_size_kb": file_size_kb,
             "user_rank": user_rank,
             "user_rating": user_rating,
@@ -416,7 +417,7 @@ def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str =
     installed = find_installed_models()
     pending_items = []
     for m in installed:
-        stem = m.stem
+        stem = split_base_stem(m.name)
         if stem.lower() in benchmarked_folder_names:
             continue
         
@@ -428,7 +429,8 @@ def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str =
         if matched_any:
             continue
 
-        size_gb = round(m.stat().st_size / (1024**3), 2)
+        total_bytes = get_split_group_size_bytes(m)
+        size_gb = round(total_bytes / (1024**3), 2)
         
         # Check user rating for pending
         p_rating = None
@@ -454,7 +456,7 @@ def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str =
             "has_benchmark": False,
             "status": "pending",
             "file_size_gb": size_gb,
-            "file_size_kb": round(m.stat().st_size / 1024, 0),
+            "file_size_kb": round(total_bytes / 1024, 0),
             "user_rank": "Pendiente",
             "user_rating": 0.0,
             "rating_str": f"{p_stars}★ (Sin Evaluar)" if p_stars > 0 else "Sin Evaluar",

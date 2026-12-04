@@ -54,4 +54,19 @@ echo [AI-CLAUDE] Conectando Claude Code al servidor local (http://127.0.0.1:%POR
 echo [AI-CLAUDE] Modelo configurado: %MODEL_FILE%
 echo.
 
+if /i "%~1"=="--help" goto :direct_claude
+if /i "%~1"=="-h" goto :direct_claude
+if /i "%~1"=="--version" goto :direct_claude
+if /i "%~1"=="-v" goto :direct_claude
+
+set "PY_BIN="
+if exist "%PROJECT_ROOT%\venv\Scripts\python.exe" set "PY_BIN=%PROJECT_ROOT%\venv\Scripts\python.exe"
+if not defined PY_BIN for %%X in (python.exe) do set "PY_BIN=%%~$PATH:X"
+
+if defined PY_BIN if exist "%SCRIPT_DIR%ai-claude-proxy.py" (
+    "%PY_BIN%" "%SCRIPT_DIR%ai-claude-proxy.py" %*
+    exit /b !ERRORLEVEL!
+)
+
+:direct_claude
 claude %*

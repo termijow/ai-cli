@@ -84,4 +84,28 @@ if ! curl -sf "http://127.0.0.1:${PORT}/health" > /dev/null 2>&1; then
     [[ "$ans" != "s" && "$ans" != "S" ]] && exit 1
 fi
 
+PY_BIN=""
+if [[ -x "$PROJECT_ROOT/venv/Scripts/python.exe" ]]; then
+    PY_BIN="$PROJECT_ROOT/venv/Scripts/python.exe"
+elif [[ -x "$PROJECT_ROOT/venv/bin/python" ]]; then
+    PY_BIN="$PROJECT_ROOT/venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+    PY_BIN="$(command -v python3)"
+elif command -v python >/dev/null 2>&1; then
+    PY_BIN="$(command -v python)"
+fi
+
+if [[ -n "$PY_BIN" && -f "$SCRIPT_DIR/ai-claude-proxy.py" ]]; then
+    PROXY_PY="$SCRIPT_DIR/ai-claude-proxy.py"
+    if [[ "$PY_BIN" == *.exe ]] && command -v cygpath >/dev/null 2>&1; then
+        PROXY_PY="$(cygpath -w "$PROXY_PY")"
+        if [[ -n "$CLAUDE_BIN" ]]; then
+            export AI_CLAUDE_BIN="$(cygpath -w "$CLAUDE_BIN")"
+        fi
+    else
+        export AI_CLAUDE_BIN="$CLAUDE_BIN"
+    fi
+    exec "$PY_BIN" "$PROXY_PY" "$@"
+fi
+
 exec "$CLAUDE_BIN" "$@"
