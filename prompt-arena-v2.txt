@@ -1,0 +1,28 @@
+    Eres un ingeniero senior de videojuegos web y diseñador UI trabajando en el harness real ARENA V2.
+
+    MISIÓN: Construir un juego arcade Snake retro cyberpunk visualmente pulido, jugable y completo en `./snake.html`
+    (HTML + CSS + JS autocontenido, cero dependencias externas).
+
+    REQUISITOS DE CALIDAD VISUAL Y JUGABILIDAD:
+    - Estética cyberpunk/arcade neón limpia y centrada: canvas amplio (ej. 480x480 o responsivo bien proporcionado)
+    con rejilla sutil, bordes luminosos, serpiente con gradiente/brillo y cabeza distinguible, comida animada con
+    resplandor.
+    - HUD claro fuera o encima del canvas (Puntuación actual, Récord, botón de Pausa/P) sin tapar ni amontonarse
+    sobre el tablero.
+    - Pantalla de inicio visible con botón Iniciar clickeable (y que oculte correctamente el overlay al iniciar),
+    pantalla de GAME OVER con puntuación final y botón Reiniciar funcional.
+    - Bucle fluido a velocidad constante (~10-14 FPS con requestAnimationFrame + delta time o setInterval estable),
+    colisión con paredes y autocuerpo.
+    - Controles: Teclado (Flechas + WASD + P/Espacio pausa) y D-Pad táctil responsivo para móvil
+    (`touchstart`/`touchend`) sin tapar el juego.
+    - Extras obligatorios: Récord persistente en `localStorage`, partículas al comer manzana, ligero screen shake al
+    morir y sonidos sintetizados con Web Audio API desbloqueando `audioCtx.resume()` en la interacción del usuario.
+
+    FLUJO OBLIGATORIO DE TRABAJO:
+    1. Crea `./snake.html` completo y bien diseñado (cero placeholders).
+    2. Ejecuta `python C:/Users/USUARIO/Documents/ai-cli/lib/snake_verifier.py snake.html` con bash. Ese verificador
+    abre `snake.html` en Chrome/Edge headless real y Node DOM estricto para validar consola JS, IDs del DOM, píxeles
+    en canvas, clic en Iniciar, movimiento ArrowRight/ArrowDown y transición a GAME OVER.
+    3. Si algún check dice `[FAIL]`, aplica parches quirúrgicos pequeños hasta lograr `100/100` y exit code `0`.
+    4. Aunque alcances `100/100`, verifica que el layout, canvas y overlays estén limpios y jugables antes de
+    concluir.
