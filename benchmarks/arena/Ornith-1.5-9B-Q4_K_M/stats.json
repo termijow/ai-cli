@@ -1,0 +1,27 @@
+{
+  "model": "Ornith-1.5-9B-Q4_K_M.gguf",
+  "size_gb": 5.38,
+  "tokens": 70926,
+  "time_s": 1587.53,
+  "speed": 24.94,
+  "score": 85,
+  "disqualified": false,
+  "disqualified_reason": "",
+  "passed_checks": [
+    "Estructura HTML5 v\u00e1lida (+10)",
+    "Meta viewport para responsividad m\u00f3vil (+5)",
+    "JavaScript 100% v\u00e1lido y libre de errores de sintaxis (+15)",
+    "Canvas 2D con contexto gr\u00e1fico inicializado (+15)",
+    "Bucle de juego (Game Loop) continuo y funcional (+10)",
+    "Web Audio API completa con sintetizador procedimental y .resume() en interacci\u00f3n (+15)",
+    "Controles duales completos: Teclado (WASD/Flechas) + D-Pad t\u00e1ctil m\u00f3vil (+15)",
+    "R\u00e9cord persistente (High Score) en localStorage (+10)",
+    "Efectos visuales especiales (part\u00edculas / screen shake) (+5)"
+  ],
+  "failed_checks": [
+    "BUG RUNTIME JAVASCRIPT: TypeError: canvas.getBoundingClientRect is not a function. Aseg\u00farate de que todas las variables y elementos del DOM est\u00e9n definidos en el \u00e1mbito (scope) correcto."
+  ],
+  "iterations": 4,
+  "out_file": "C:\\Users\\USUARIO\\Documents\\ai-cli\\benchmarks\\arena\\Ornith-1.5-9B-Q4_K_M\\snake.html",
+  "timestamp": "2026-12-04 01:33:52"
+}

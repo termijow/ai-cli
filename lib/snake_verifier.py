@@ -946,6 +946,13 @@ def evaluate_snake_html(code_str: str, use_browser: bool = True) -> tuple[int, l
 
 
 def main() -> int:
+    try:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        if hasattr(sys.stderr, "reconfigure"):
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("snake.html")
     if not target.is_file():
         print(f"ERROR: No existe {target}", file=sys.stderr)

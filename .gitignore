@@ -45,6 +45,7 @@ backend/*.log
 .ai_cli_db.db-journal
 
 # Temporary files
+benchmarks/.harness_bin/
 *.tmp
 *.bak
 *.swp

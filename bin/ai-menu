@@ -58,7 +58,9 @@ get_vram_info() {
 get_savings_total() {
     local savings_file="$HOME/.ai_cli_savings"
     if [[ -f "$savings_file" ]]; then
-        cat "$savings_file" 2>/dev/null || echo "0.00"
+        local raw
+        raw=$(tr -d '\r\n' < "$savings_file" 2>/dev/null)
+        echo "${raw:-0.00}"
     else
         echo "0.00"
     fi
@@ -188,7 +190,7 @@ main_menu() {
         echo -e "  ${BOLD}5)${NC} 📜 ${MAGENTA}Historial de Consultas Recientes${NC} (ai-history)"
         echo -e "  ${BOLD}6)${NC} 💡 ${BLUE}Centro de Ayuda & Guía (ai-help)${NC}"
         echo -e "  ${BOLD}7)${NC} 🔍 ${CYAN}Validar Sistema & Dependencias${NC} (ai-validate)"
-        echo -e "  ${BOLD}8)${NC} ⚔️  ${YELLOW}Arena & Torneo de Modelos${NC} (ai arena)"
+        echo -e "  ${BOLD}8)${NC} ⚔️  ${YELLOW}Arena v2 & Torneo de Modelos${NC} (ai arena)"
         echo -e "  ${BOLD}0)${NC} 🚪 ${RED}Salir${NC}"
         echo ""
         read -p "Selecciona una opción [1-8, 0]: " menu_choice

@@ -48,12 +48,28 @@ from gguf_utils import (
     is_secondary_split_gguf,
     split_base_stem,
 )
+from savings_tracker import (
+    parse_pi_session_file,
+    record_session_delta,
+    record_usage,
+    sync_all_sessions,
+)
 from snake_verifier import evaluate_snake_html
 
 MODELS_DIR = PROJECT_ROOT / "models"
 PRESETS_DIR = PROJECT_ROOT / "presets"
-RESULTS_DIR = PROJECT_ROOT / "benchmarks" / "arena"
+ARENA_TRACK = "v2"
+RESULTS_DIR = PROJECT_ROOT / "benchmarks" / "arena_v2"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def set_arena_track(track: str) -> None:
+    global ARENA_TRACK, RESULTS_DIR, USER_RATINGS_FILE
+    norm = "v1" if str(track).strip().lower() == "v1" else "v2"
+    ARENA_TRACK = norm
+    RESULTS_DIR = PROJECT_ROOT / "benchmarks" / ("arena" if norm == "v1" else "arena_v2")
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    USER_RATINGS_FILE = RESULTS_DIR / "user_ratings.json"
 
 
 def resolve_llama_bin(is_prism=False):
@@ -89,7 +105,7 @@ LLAMA_PRISM = resolve_llama_bin(is_prism=True)
 # Reglas del Torneo Estandarizado
 STANDARD_THINKING_BUDGET = 8192
 STANDARD_MAX_TOKENS = 16384
-MAX_TEST_TOKEN_BUDGET = 100000
+MAX_TEST_TOKEN_BUDGET = int(os.environ.get("AI_ARENA_TOKEN_BUDGET", "0") or 0)  # 0 = Ilimitado (estilo TUI)
 MIN_ARENA_CTX_SIZE = 32768
 
 
@@ -940,21 +956,27 @@ def query_model_streaming(messages, port=1234, max_tokens=STANDARD_MAX_TOKENS, m
     )
 
 
-def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET, max_iterations=4):
+def run_loop_engineering_benchmark(
+    model_path,
+    max_session_tokens=MAX_TEST_TOKEN_BUDGET,
+    max_iterations=4,
+    mode_label="loop",
+):
     """
     Harness de Loop Engineering / TDD iterativo:
     Ejecuta el modelo, testea el resultado con Node.js y verificadores profundos,
     le entrega feedback de fallos al modelo y permite que itere hasta alcanzar 100/100
-    o agotar el presupuesto de 100k tokens con auto-compaction.
+    (con presupuesto ilimitado o el límite configurado en max_session_tokens).
     """
     model_name = model_path.name
     print(c_cyan(f"\n========================================================"))
-    print(c_yellow(f"🚀 INICIANDO HARNESS LOOP ENGINEERING: {model_name}"))
+    print(c_yellow(f"🚀 INICIANDO HARNESS ARENA {ARENA_TRACK.upper()} ({mode_label.upper()}): {model_name}"))
     print(c_cyan(f"========================================================"))
     print(f"📦 Tamaño: {get_split_group_size_bytes(model_path) / (1024**3):.2f} GB")
     print(f"🧠 Thinking Budget: {STANDARD_THINKING_BUDGET} tokens / iteración")
     print(f"📤 Ventana Max Output: {STANDARD_MAX_TOKENS} tokens / iteración")
-    print(f"🎯 Presupuesto Total de Sesión: {max_session_tokens:,} tokens")
+    budget_str = f"{max_session_tokens:,} tokens" if max_session_tokens and max_session_tokens > 0 else "Ilimitado (∞, estilo TUI)"
+    print(f"🎯 Presupuesto Total de Sesión: {budget_str}")
     print(f"🔄 Máximo de Iteraciones TDD: {max_iterations}")
 
 
@@ -976,6 +998,8 @@ def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN
     ]
 
     total_session_tokens = 0
+    total_in_tokens = 0
+    total_out_tokens = 0
     iteration = 1
     best_score = 0
     best_code = ""
@@ -987,10 +1011,13 @@ def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN
     disqualified_reason = ""
 
     try:
-        while iteration <= max_iterations and total_session_tokens < max_session_tokens:
+        while iteration <= max_iterations and (not max_session_tokens or max_session_tokens <= 0 or total_session_tokens < max_session_tokens):
             print(c_cyan(f"\n──────────────────────────────────────────────────────────"))
             print(c_yellow(f"🔄 ITERACIÓN {iteration} / {max_iterations}"))
-            print(f"📊 Presupuesto usado: {c_bold(f'{total_session_tokens:,}')} / {max_session_tokens:,} tokens (Restante: {max_session_tokens - total_session_tokens:,})")
+            if max_session_tokens and max_session_tokens > 0:
+                print(f"📊 Presupuesto usado: {c_bold(f'{total_session_tokens:,}')} / {max_session_tokens:,} tokens (Restante: {max_session_tokens - total_session_tokens:,})")
+            else:
+                print(f"📊 Tokens acumulados: {c_bold(f'{total_session_tokens:,}')} (Presupuesto: ∞ Ilimitado)")
             print(c_cyan(f"──────────────────────────────────────────────────────────"))
 
             messages = check_and_compact_context(messages, max_ctx=ctx_limit)
@@ -1008,9 +1035,23 @@ def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN
 
             turn_tokens = res.prompt_tokens + res.completion_tokens
             total_session_tokens += turn_tokens
+            total_in_tokens += res.prompt_tokens
+            total_out_tokens += res.completion_tokens
             total_time += res.elapsed_s
             if res.tok_sec > 0:
                 speeds.append(res.tok_sec)
+
+            try:
+                save_res = record_usage(
+                    res.prompt_tokens,
+                    res.completion_tokens,
+                    query_type=f"arena_{mode_label}",
+                    model=model_name,
+                )
+                if save_res.get("recorded"):
+                    print(c_green(f"\n💸 Alcancía: +${save_res['delta_savings']:.4f} USD ({res.prompt_tokens:,} in / {res.completion_tokens:,} out) -> Total ${save_res['total_savings']:.2f} USD"))
+            except Exception:
+                pass
 
             if res.loop_detected:
                 disqualified = True
@@ -1071,7 +1112,7 @@ def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN
                 print(c_green("El modelo satisfizo absolutamente todos los requerimientos y pasó las pruebas sin errores."))
                 break
 
-            if total_session_tokens >= max_session_tokens:
+            if max_session_tokens and max_session_tokens > 0 and total_session_tokens >= max_session_tokens:
                 print(c_yellow(f"\n⚠️ Presupuesto total de {max_session_tokens:,} tokens alcanzado. Finalizando ciclo TDD."))
                 break
 
@@ -1102,8 +1143,12 @@ def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN
 
     bench_res = {
         "model": model_name,
+        "harness_version": ARENA_TRACK,
+        "mode": mode_label,
         "size_gb": round(get_split_group_size_bytes(model_path) / (1024**3), 2),
         "tokens": total_session_tokens,
+        "input_tokens": total_in_tokens,
+        "output_tokens": total_out_tokens,
         "time_s": round(total_time, 2),
         "speed": round(avg_speed, 2),
         "score": 0 if disqualified else best_score,
@@ -1123,7 +1168,236 @@ def run_loop_engineering_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN
     return bench_res
 
 
-def run_pi_agent_benchmark(model_path):
+def _ensure_harness_python_shims() -> Path:
+    """Create cross-shell python/python3 shims so Pi bash/powershell never hits Store stubs."""
+    shim_dir = PROJECT_ROOT / "benchmarks" / ".harness_bin"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    py_exe = str(Path(sys.executable).resolve())
+    py_posix = py_exe.replace("\\", "/")
+    if len(py_posix) >= 2 and py_posix[1] == ":":
+        py_posix = "/" + py_posix[0].lower() + py_posix[2:]
+    for name in ("python", "python3"):
+        sh_path = shim_dir / name
+        sh_path.write_text(f'#!/bin/sh\nexec "{py_posix}" "$@"\n', encoding="utf-8", newline="\n")
+        cmd_path = shim_dir / f"{name}.cmd"
+        cmd_path.write_text(f'@echo off\r\n"{py_exe}" %*\r\n', encoding="utf-8", newline="")
+        try:
+            os.chmod(sh_path, 0o755)
+        except Exception:
+            pass
+    return shim_dir
+
+
+def _decode_json_str_chunk(chunk: str, state: dict) -> str:
+    """Decode common JSON string escapes incrementally across streaming deltas."""
+    out: list[str] = []
+    esc = bool(state.get("esc_pending", False))
+    for ch in chunk:
+        if esc:
+            esc = False
+            if ch == "n":
+                out.append("\n")
+            elif ch == "t":
+                out.append("  ")
+            elif ch == "r":
+                continue
+            else:
+                out.append(ch)
+        elif ch == "\\":
+            esc = True
+        else:
+            out.append(ch)
+    state["esc_pending"] = esc
+    return "".join(out)
+
+
+def _extract_pi_text_blocks(container) -> str:
+    if not isinstance(container, dict):
+        return ""
+    blocks = container.get("content", [])
+    if not isinstance(blocks, list):
+        return ""
+    parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+    return "\n".join(p for p in parts if p)
+
+
+def render_pi_json_event(evt: dict, state: dict, out=None) -> None:
+    """Render Pi --mode json NDJSON events live token-by-token to terminal."""
+    if out is None:
+        out = sys.stdout
+    etype = evt.get("type", "")
+
+    def _w(text: str) -> None:
+        out.write(text)
+        out.flush()
+
+    if etype == "turn_start":
+        state["turn_idx"] = int(state.get("turn_idx", 0)) + 1
+        state["turn_start"] = time.time()
+        state["esc_pending"] = False
+        _w(f"\n\033[1;36m─── 🔄 Turno {state['turn_idx']} (Pi Agent Streaming) ───\033[0m\n")
+        return
+
+    if etype == "message_update":
+        ame = evt.get("assistantMessageEvent") or {}
+        sub = ame.get("type", "")
+        if sub == "thinking_start":
+            state["in_thinking"] = True
+            _w("\033[90m[🧠 Pensando...]\n")
+        elif sub == "thinking_delta":
+            _w(ame.get("delta", ""))
+        elif sub == "thinking_end":
+            if state.get("in_thinking"):
+                _w("\033[0m\n")
+                state["in_thinking"] = False
+        elif sub == "text_start":
+            state["in_text"] = True
+            _w("\n\033[1;37m💬 Respuesta:\033[0m\n")
+        elif sub == "text_delta":
+            _w(ame.get("delta", ""))
+        elif sub == "text_end":
+            if state.get("in_text"):
+                _w("\n")
+                state["in_text"] = False
+        elif sub == "toolcall_start":
+            tname = ame.get("toolName", "tool")
+            state["esc_pending"] = False
+            state["in_toolcall"] = True
+            _w(f"\n\033[1;33m🔧 [Tool: {tname}]\033[0m \033[36m")
+        elif sub == "toolcall_delta":
+            decoded = _decode_json_str_chunk(ame.get("delta", ""), state)
+            _w(decoded)
+        elif sub == "toolcall_end":
+            if state.get("in_toolcall"):
+                _w("\033[0m\n")
+                state["in_toolcall"] = False
+                state["esc_pending"] = False
+        elif sub == "error":
+            err = (ame.get("error") or {}).get("errorMessage") or ame.get("reason") or "Error de modelo"
+            _w(f"\n\033[1;31m❌ Error stream Pi: {err}\033[0m\n")
+        return
+
+    if etype == "tool_execution_start":
+        tname = evt.get("toolName", "tool")
+        args = evt.get("args") or {}
+        brief = ""
+        if isinstance(args, dict):
+            brief = str(args.get("command") or args.get("path") or args.get("pattern") or "")[:90]
+        suffix = f" ({brief})" if brief else ""
+        _w(f"\033[1;34m⚙️  Ejecutando {tname}{suffix}...\033[0m\n")
+        return
+
+    if etype == "tool_execution_update":
+        cid = evt.get("toolCallId", "")
+        txt = _extract_pi_text_blocks(evt.get("partialResult"))
+        if txt:
+            seen_map = state.setdefault("last_tool_partial", {})
+            prev_len = int(seen_map.get(cid, 0))
+            if len(txt) > prev_len:
+                delta_txt = txt[prev_len:]
+                seen_map[cid] = len(txt)
+                _w(delta_txt)
+        return
+
+    if etype == "tool_execution_end":
+        tname = evt.get("toolName", "tool")
+        cid = evt.get("toolCallId", "")
+        is_err = bool(evt.get("isError", False))
+        dur = evt.get("durationMs")
+        dur_str = f" ({dur}ms)" if dur is not None else ""
+        badge = f"\033[1;31m❌ {tname}{dur_str}\033[0m" if is_err else f"\033[1;32m✓ {tname}{dur_str}\033[0m"
+        _w(f"{badge}\n")
+        txt = _extract_pi_text_blocks(evt.get("result"))
+        seen_len = int(state.get("last_tool_partial", {}).pop(cid, 0))
+        if txt and seen_len == 0:
+            limit = 1800 if tname in ("bash", "powershell") else 350
+            snippet = txt[:limit] + ("..." if len(txt) > limit else "")
+            _w(f"\033[90m{snippet}\033[0m\n")
+        elif txt and len(txt) > seen_len:
+            _w(txt[seen_len:] + "\n")
+        return
+
+    if etype == "compaction_start":
+        _w(f"\n\033[1;35m🥧 [Auto-Compaction iniciada: {evt.get('reason', 'threshold')}]\033[0m\n")
+        return
+
+    if etype == "compaction_end":
+        _w("\033[1;32m✓ Contexto compactado cleanly\033[0m\n")
+        return
+
+    if etype == "turn_end":
+        msg = evt.get("message") or {}
+        usage = msg.get("usage") or {}
+        content = msg.get("content") or []
+        has_tool_or_text = any(
+            isinstance(b, dict) and b.get("type") in ("text", "toolCall") and (
+                b.get("type") == "toolCall" or bool(str(b.get("text", "")).strip())
+            )
+            for b in content
+        )
+        think_tail = "\n".join(
+            str(b.get("thinking", ""))[-450:]
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "thinking"
+        )
+        state["last_stop_reason"] = str(msg.get("stopReason", "") or "")
+        state["last_had_tool_or_text"] = has_tool_or_text
+        state["last_thinking_tail"] = think_tail
+        in_t = (
+            int(usage.get("input", 0) or 0)
+            + int(usage.get("cacheRead", 0) or 0)
+            + int(usage.get("cacheWrite", 0) or 0)
+        )
+        out_t = int(usage.get("output", 0) or 0)
+        state["cum_in"] = int(state.get("cum_in", 0)) + in_t
+        state["cum_out"] = int(state.get("cum_out", 0)) + out_t
+        elapsed = max(0.01, time.time() - float(state.get("turn_start", time.time())))
+        tps = out_t / elapsed if out_t > 0 else 0.0
+        tot = state["cum_in"] + state["cum_out"]
+        _w(
+            f"\033[1;36m📊 Turno {state.get('turn_idx', 1)}: +{in_t:,} in / +{out_t:,} out | "
+            f"⚡ {tps:.1f} tok/s | Acumulado: {tot:,} tokens\033[0m\n"
+        )
+        return
+
+
+def build_pi_followup_prompt(
+    round_idx: int,
+    score: int,
+    failed_items: list[str],
+    has_snake_file: bool,
+    thinking_leak_detected: bool = False,
+) -> str:
+    """Build targeted wakeup prompt when Pi exits before passing 100/100."""
+    lines = [
+        f"[HARNESS ARENA V2 — REANUDACIÓN RONDA {round_idx + 1}]",
+    ]
+    if thinking_leak_detected:
+        lines.append(
+            "⚠️ ALERTA CRÍTICA: En el turno anterior dejaste `<tool_call>` o código dentro de tu bloque `<think>` sin cerrarlo con `</think>`, "
+            "por eso NO se ejecutó ninguna herramienta y el turno terminó vacío.\n"
+            "Piensa máximo 2-3 líneas breves, CIERRA `</think>` de inmediato y ejecuta directamente la llamada real a la herramienta."
+        )
+    if not has_snake_file:
+        lines.append(
+            "Aún no existe `./snake.html` en este directorio. Crea `./snake.html` completo ahora usando `write` "
+            "y luego ejecuta `python verify_snake.py snake.html`."
+        )
+        return "\n\n".join(lines)
+
+    lines.append(f"El agente se detuvo pero `./snake.html` sigue con {score}/100 en `verify_snake.py`.")
+    if failed_items:
+        lines.append("FALLOS PENDIENTES POR CORREGIR:\n" + "\n".join(f"- {f}" for f in failed_items))
+    lines.extend([
+        "INSTRUCCIONES DE PARCHE QUIRÚRGICO:\n"
+        "1. Mantén `<think>` muy corto, cierra `</think>`, y usa `read` (con offset/limit) solo alrededor de las líneas con error.\n"
+        "2. Aplica parches pequeños y puntuales con `edit` (NO reescribas todo `snake.html` desde cero con `write`).\n"
+        "3. Vuelve a ejecutar `python verify_snake.py snake.html` hasta lograr `100/100`."
+    ])
+    return "\n\n".join(lines)
+
+
+def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET):
     """Ejecuta el harness del agente Pi (@earendil-works/pi-coding-agent) en modo no-interactivo."""
     model_name = model_path.name
     print(c_cyan(f"\n========================================================"))
@@ -1132,7 +1406,8 @@ def run_pi_agent_benchmark(model_path):
     print(f"📦 Tamaño: {get_split_group_size_bytes(model_path) / (1024**3):.2f} GB")
     print(f"🧠 Pi Thinking Budget: High (8,192 tokens)")
     print(f"🥧 Compaction: Activa (reserveTokens=16k, keepRecent=20k)")
-    print(f"🎯 Presupuesto de Sesión: {MAX_TEST_TOKEN_BUDGET:,} tokens")
+    budget_str = f"{max_session_tokens:,} tokens" if max_session_tokens and max_session_tokens > 0 else "Ilimitado (∞ — el agente decide cuándo terminar; Ctrl+C para interrumpir)"
+    print(f"🎯 Presupuesto de Sesión: {budget_str}")
 
 
     print(c_blue("\n✦ Levantando llama-server con aceleración Vulkan y preset calibrado..."))
@@ -1145,6 +1420,20 @@ def run_pi_agent_benchmark(model_path):
     model_safe_dir = RESULTS_DIR / split_base_stem(model_name)
     model_safe_dir.mkdir(parents=True, exist_ok=True)
 
+    # Limpiar archivos de ejecuciones previas para empezar desde workspace limpio
+    for old_name in ("snake.html", "stats.json", "pi_session.jsonl"):
+        old_p = model_safe_dir / old_name
+        try:
+            if old_p.exists():
+                old_p.unlink()
+        except Exception:
+            pass
+    for old_iter in model_safe_dir.glob("snake_iter_*.html"):
+        try:
+            old_iter.unlink()
+        except Exception:
+            pass
+
     verifier_shim = model_safe_dir / "verify_snake.py"
     lib_dir_posix = str((PROJECT_ROOT / "lib").resolve()).replace("\\", "/")
     verifier_shim.write_text(
@@ -1156,34 +1445,221 @@ def run_pi_agent_benchmark(model_path):
     )
 
     pi_prompt = (
-        "Eres un ingeniero senior de videojuegos web trabajando en un harness TDD real.\n"
-        "Tu misión es crear `snake.html` en este directorio actual y verificarlo hasta obtener 100/100.\n"
-        "Requisitos del juego:\n"
-        "- HTML único autocontenido con Canvas 2D cyberpunk/neón, bucle fluido (requestAnimationFrame + delta accumulator o setInterval) a 10-14 FPS.\n"
-        "- Pantalla de inicio visible con botón Iniciar/Reiniciar clickeable (sin overlays ocultos ni bloqueando clics), pantalla GAME OVER al chocar y pausa.\n"
-        "- Controles por teclado (Flechas + WASD) y D-Pad táctil móvil (touchstart/touchend).\n"
-        "- Récord persistente en localStorage, partículas al comer, screen shake al morir y Web Audio API sintetizada con audioCtx.resume() en interacción.\n\n"
-        "FLUJO OBLIGATORIO:\n"
-        "1. Escribe `snake.html` completo (cero placeholders).\n"
-        "2. Ejecuta `python verify_snake.py snake.html` con tu herramienta bash. Ese script abre `snake.html` en Chrome/Edge headless real y Node DOM estricto para validar consola JS, IDs del DOM, píxeles de canvas, clic en Iniciar, pulsación ArrowRight/ArrowDown y transición a GAME OVER.\n"
-        "3. Si algún check dice [FAIL], lee la causa exacta, aplica parches quirúrgicos sobre `snake.html` (usando edit/read, NO reescribas todo a ciegas) y vuelve a ejecutar `python verify_snake.py snake.html` hasta lograr 100/100 y exit code 0."
+        "Eres un ingeniero senior de videojuegos web y diseñador UI trabajando en el harness real ARENA V2.\n"
+        "Ya estás ubicado dentro del directorio de trabajo actual (`./`). NO ejecutes `cd /C:/...`; usa directamente rutas relativas (`snake.html`).\n"
+        "REGLA CRÍTICA DE FORMATO: Mantén tu `<think>` breve (< 300 palabras), CIERRA siempre `</think>` antes de invocar herramientas y NUNCA escribas código completo ni etiquetas `<tool_call>` dentro de `<think>`.\n\n"
+        "MISIÓN: Construir un juego arcade Snake retro cyberpunk visualmente pulido, jugable y completo en `./snake.html` (HTML + CSS + JS autocontenido, cero dependencias externas).\n\n"
+        "REQUISITOS DE CALIDAD VISUAL Y JUGABILIDAD:\n"
+        "- Estética cyberpunk/arcade neón limpia y centrada: canvas amplio (ej. 480x480 o responsivo bien proporcionado) con rejilla sutil, bordes luminosos, serpiente con gradiente/brillo y cabeza distinguible, comida animada con resplandor.\n"
+        "- HUD claro fuera o encima del canvas (Puntuación actual, Récord, botón de Pausa/P) sin tapar ni amontonarse sobre el tablero.\n"
+        "- Pantalla de inicio visible con botón Iniciar clickeable (y que oculte correctamente el overlay al iniciar), pantalla de GAME OVER con puntuación final y botón Reiniciar funcional.\n"
+        "- Bucle fluido a velocidad constante (~10-14 FPS con requestAnimationFrame + delta time o setInterval estable), colisión con paredes y autocuerpo.\n"
+        "- Controles: Teclado (Flechas + WASD + P/Espacio pausa) y D-Pad táctil responsivo para móvil (`touchstart`/`touchend`) sin tapar el juego.\n"
+        "- Extras obligatorios: Récord persistente en `localStorage`, partículas al comer manzana, ligero screen shake al morir y sonidos sintetizados con Web Audio API desbloqueando `audioCtx.resume()` en la interacción del usuario.\n\n"
+        "FLUJO OBLIGATORIO DE TRABAJO:\n"
+        "1. Crea `./snake.html` completo y bien diseñado usando `write` (cero placeholders).\n"
+        "2. Ejecuta `python verify_snake.py snake.html` con `bash` o `powershell`. Ese verificador abre `snake.html` en Chrome/Edge headless real y Node DOM estricto para validar consola JS, IDs del DOM, píxeles en canvas, clic en Iniciar, movimiento ArrowRight/ArrowDown y transición a GAME OVER.\n"
+        "3. Si algún check dice `[FAIL]`, usa `read` (con offset/limit en las líneas afectadas) y aplica parches quirúrgicos pequeños con `edit` (NO reescribas todo el archivo desde cero) y vuelve a correr `python verify_snake.py snake.html` hasta lograr `100/100` y exit code `0`.\n"
+        "4. Aunque alcances `100/100`, verifica que el layout, canvas y overlays estén limpios y jugables antes de concluir."
     )
 
 
+    pi_session_file = model_safe_dir / "pi_session.jsonl"
+
     t0 = time.time()
+    import hashlib
+    import shutil
+    import threading
+    harness_bin = _ensure_harness_python_shims()
     env = os.environ.copy()
     env["LLAMA_BASE_URL"] = "http://127.0.0.1:1234"
-    env["PATH"] = r"C:\Program Files\nodejs;C:\Users\USUARIO\AppData\Roaming\npm;" + env.get("PATH", "")
+    env["PI_OFFLINE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    py_dir = str(Path(sys.executable).resolve().parent)
+    extra_paths = [str(harness_bin), py_dir]
+    if sys.platform == "win32":
+        git_bash_candidates = [
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Git" / "bin",
+            Path(r"C:\Program Files\Git\bin"),
+            Path(r"C:\Program Files\nodejs"),
+            Path.home() / "AppData" / "Roaming" / "npm",
+        ]
+        extra_paths.extend(str(p) for p in git_bash_candidates if p.exists())
+    env["PATH"] = os.pathsep.join(extra_paths) + os.pathsep + env.get("PATH", "")
 
+    pi_cli_js = Path.home() / "AppData" / "Roaming" / "npm" / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "bundle" / "cli.js"
+    node_exe = shutil.which("node", path=env["PATH"])
+    if sys.platform == "win32" and node_exe and pi_cli_js.exists():
+        pi_base_cmd = [node_exe, str(pi_cli_js)]
+        use_shell = False
+    else:
+        pi_bin = shutil.which("pi", path=env["PATH"]) or "pi"
+        pi_base_cmd = [pi_bin]
+        use_shell = (sys.platform == "win32")
 
-    pi_cmd = ["pi", "-p", pi_prompt, "--thinking", "high", "--approve"]
+    pi_common_args = [
+        "--provider", "local",
+        "--model", "localmodel",
+        "--mode", "json",
+        "--thinking", "high",
+        "--tools", "read,write,edit,bash,powershell,grep,ls",
+        "--no-extensions",
+        "--no-mcp",
+        "--session", str(pi_session_file),
+        "--approve",
+    ]
 
+    max_pi_wall_seconds = int(os.environ.get("AI_ARENA_PI_TIMEOUT", "0") or 0)
+    max_pi_wakeups = int(os.environ.get("AI_ARENA_PI_MAX_ROUNDS", "6") or 6)
+    interrupted_by_user = False
+    out_file = model_safe_dir / "snake.html"
+    stream_state: dict = {"cum_in": 0, "cum_out": 0}
+    round_idx = 1
+    current_prompt = pi_prompt
+    prev_fingerprint = None
+    stagnation_count = 0
+    best_score = -1
+    best_code = ""
+    best_passed: list[str] = []
+    best_failed: list[str] = []
 
-    print(c_green("\n✦ Lanzando agente Pi con verificador Chrome/DOM en vivo...\n"))
+    print(c_green("\n✦ Lanzando agente Pi (Arena V2 Real Harness) con streaming token-a-token en vivo...\n"))
     try:
-        subprocess.run(pi_cmd, cwd=str(model_safe_dir), env=env, shell=(sys.platform == "win32"))
-    except Exception as e:
-        print(c_red(f"Error ejecutando Pi: {e}"))
+        while round_idx <= max_pi_wakeups:
+            if round_idx > 1:
+                print(c_yellow(f"\n🔁 [HARNESS WAKEUP RONDA {round_idx}/{max_pi_wakeups}] Reanudando sesión Pi para corregir fallos pendientes..."))
+
+            proc = None
+            stderr_thread = None
+            round_cmd = pi_base_cmd + pi_common_args + ["-p", current_prompt]
+            stream_state["last_had_tool_or_text"] = True
+            stream_state["last_thinking_tail"] = ""
+            try:
+                proc = subprocess.Popen(
+                    round_cmd,
+                    cwd=str(model_safe_dir),
+                    env=env,
+                    shell=use_shell,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=1,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+
+                def _drain_stderr():
+                    if not proc or not proc.stderr:
+                        return
+                    for err_line in proc.stderr:
+                        clean_err = err_line.rstrip()
+                        if clean_err:
+                            print(c_yellow(f"[pi stderr] {clean_err}"))
+
+                stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+                stderr_thread.start()
+
+                hit_limit = False
+                if proc.stdout:
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if line:
+                            try:
+                                evt = json.loads(line)
+                                if isinstance(evt, dict):
+                                    render_pi_json_event(evt, stream_state)
+                            except json.JSONDecodeError:
+                                print(raw_line, end="", flush=True)
+
+                        elapsed = time.time() - t0
+                        if max_pi_wall_seconds > 0 and elapsed >= max_pi_wall_seconds:
+                            print(c_yellow(f"\n⚠️ Timeout de Pi alcanzado ({max_pi_wall_seconds}s); deteniendo sesión de forma segura..."))
+                            proc.terminate()
+                            hit_limit = True
+                            break
+                        tot_stream = int(stream_state.get("cum_in", 0)) + int(stream_state.get("cum_out", 0))
+                        if max_session_tokens and max_session_tokens > 0 and tot_stream >= max_session_tokens:
+                            print(c_yellow(f"\n⚠️ Presupuesto máximo de {max_session_tokens:,} tokens alcanzado en Pi; deteniendo sesión..."))
+                            proc.terminate()
+                            hit_limit = True
+                            break
+
+                if proc and proc.poll() is None:
+                    try:
+                        proc.wait(timeout=10)
+                    except Exception:
+                        proc.kill()
+                if stderr_thread:
+                    stderr_thread.join(timeout=2)
+            except KeyboardInterrupt:
+                interrupted_by_user = True
+                print(c_yellow("\n\033[0m⏹️ Interrupción manual (Ctrl+C): cerrando agente Pi y guardando resultados/alcancía actuales..."))
+                if proc and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+            except Exception as e:
+                print(c_red(f"Error ejecutando Pi: {e}"))
+            finally:
+                sys.stdout.write("\033[0m")
+                sys.stdout.flush()
+                if proc:
+                    for pipe in (proc.stdout, proc.stderr):
+                        try:
+                            if pipe:
+                                pipe.close()
+                        except Exception:
+                            pass
+                if proc and proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+            code_str = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.exists() else ""
+            score, _, passed, failed = evaluate_code_deep(code_str)
+            if score >= best_score and code_str:
+                best_score = score
+                best_code = code_str
+                best_passed = passed
+                best_failed = failed
+
+            if interrupted_by_user or hit_limit or score == 100:
+                if score == 100:
+                    print(c_green(f"\n🎉 ¡Pi completó snake.html con 100/100 en ronda {round_idx}!"))
+                break
+
+            cur_hash = hashlib.sha1(code_str.encode("utf-8", errors="ignore")).hexdigest()[:12]
+            cur_fp = (score, cur_hash)
+            if prev_fingerprint == cur_fp:
+                stagnation_count += 1
+            else:
+                stagnation_count = 0
+            prev_fingerprint = cur_fp
+
+            thinking_tail = str(stream_state.get("last_thinking_tail", ""))
+            leak_detected = (not stream_state.get("last_had_tool_or_text", True)) or ("<tool_call>" in thinking_tail) or ("</function>" in thinking_tail)
+
+            if stagnation_count >= 2:
+                print(c_yellow(f"\n⚠️ Pi no produjo nuevos cambios tras {stagnation_count} reanudaciones (puntuación actual: {score}/100). Finalizando sesión."))
+                break
+            if round_idx >= max_pi_wakeups:
+                break
+
+            current_prompt = build_pi_followup_prompt(
+                round_idx=round_idx,
+                score=score,
+                failed_items=failed,
+                has_snake_file=bool(code_str.strip()),
+                thinking_leak_detected=leak_detected,
+            )
+            round_idx += 1
     finally:
         kill_server()
         try:
@@ -1195,15 +1671,48 @@ def run_pi_agent_benchmark(model_path):
 
     t_total = time.time() - t0
 
+    pi_in_tokens = 0
+    pi_out_tokens = 0
+    pi_total_tokens = 0
+    pi_speed = 0.0
+    if pi_session_file.exists():
+        pi_info = parse_pi_session_file(pi_session_file, query_type="arena_pi", model_override=model_name)
+        if pi_info:
+            pi_in_tokens = int(pi_info.get("input_tokens", 0) or 0)
+            pi_out_tokens = int(pi_info.get("output_tokens", 0) or 0)
+            pi_total_tokens = pi_in_tokens + pi_out_tokens
+            if pi_out_tokens > 0 and t_total > 0:
+                pi_speed = pi_out_tokens / t_total
+            try:
+                save_res = record_session_delta(
+                    pi_info["session_id"],
+                    pi_in_tokens,
+                    pi_out_tokens,
+                    query_type="arena_pi",
+                    model=model_name,
+                    timestamp=pi_info.get("last_timestamp"),
+                )
+                if save_res.get("recorded"):
+                    print(c_green(f"💸 Alcancía (Pi): +${save_res['delta_savings']:.4f} USD ({pi_in_tokens:,} in / {pi_out_tokens:,} out) -> Total ${save_res['total_savings']:.2f} USD"))
+            except Exception:
+                pass
+    try:
+        sync_all_sessions(quiet=True)
+    except Exception:
+        pass
 
-    out_file = model_safe_dir / "snake.html"
-    code_str = ""
-    if out_file.exists():
-        with open(out_file, "r", encoding="utf-8", errors="ignore") as f:
-            code_str = f.read()
 
-
-    score, details, passed, failed = evaluate_code_deep(code_str)
+    if best_code and best_score >= 0:
+        cur_text = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.exists() else ""
+        cur_score, _, cur_p, cur_f = evaluate_code_deep(cur_text)
+        if cur_score < best_score:
+            out_file.write_text(best_code, encoding="utf-8")
+            score, passed, failed = best_score, best_passed, best_failed
+        else:
+            score, passed, failed = cur_score, cur_p, cur_f
+    else:
+        code_str = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.exists() else ""
+        score, _, passed, failed = evaluate_code_deep(code_str)
 
 
     print(f"\n🏆 Puntuación Final alcanzada por Pi: {c_yellow(f'{score}/100')}")
@@ -1215,16 +1724,21 @@ def run_pi_agent_benchmark(model_path):
 
     bench_res = {
         "model": model_name,
+        "harness_version": ARENA_TRACK,
+        "mode": "pi",
+        "interrupted": interrupted_by_user,
         "size_gb": round(get_split_group_size_bytes(model_path) / (1024**3), 2),
-        "tokens": 0,
+        "tokens": pi_total_tokens,
+        "input_tokens": pi_in_tokens,
+        "output_tokens": pi_out_tokens,
         "time_s": round(t_total, 2),
-        "speed": 0.0,
+        "speed": round(pi_speed, 2),
         "score": score,
         "disqualified": False,
         "disqualified_reason": "",
         "passed_checks": passed,
         "failed_checks": failed,
-        "iterations": 1,
+        "iterations": round_idx,
         "out_file": str(out_file),
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -1238,7 +1752,12 @@ def run_pi_agent_benchmark(model_path):
 
 def run_single_shot_benchmark(model_path):
     """Ejecuta una única pasada rápida sin iteraciones."""
-    return run_loop_engineering_benchmark(model_path, max_session_tokens=STANDARD_MAX_TOKENS, max_iterations=1)
+    return run_loop_engineering_benchmark(
+        model_path,
+        max_session_tokens=STANDARD_MAX_TOKENS,
+        max_iterations=1,
+        mode_label="single",
+    )
 
 
 def print_and_save_leaderboard(results):
@@ -1247,7 +1766,7 @@ def print_and_save_leaderboard(results):
 
 
     header = f"\n{c_blue('╔════════════════════════════════════════════════════════════════════════════════════════════════╗')}\n"
-    header += f"{c_blue('║')} {c_yellow('🏆 LEADERBOARD ARENA DE MODELOS LOCALES (LOOP ENGINEERING & HARNESS)')}                 {c_blue('║')}\n"
+    header += f"{c_blue('║')} {c_yellow(f'🏆 LEADERBOARD ARENA {ARENA_TRACK.upper()} DE MODELOS LOCALES (CHROME CDP + DOM HARNESS)')}           {c_blue('║')}\n"
     header += f"{c_blue('╠════════════════════════════════════════════════════════════════════════════════════════════════╣')}\n"
     print(header, end="")
 
@@ -1257,13 +1776,14 @@ def print_and_save_leaderboard(results):
 
 
     md_lines = [
-        "# 🏆 Leaderboard Arena de Modelos Locales (Loop Engineering Harness)",
+        f"# 🏆 Leaderboard Arena {ARENA_TRACK.upper()} de Modelos Locales (Loop Engineering & Browser DOM Harness)",
         "",
-        "| Pos | Modelo | Estado / Puntuación | Iteraciones | Tokens Sesión | Velocidad Media | Tiempo Total | Archivo Generado |",
-        "|:---:|:---|:---:|:---:|:---:|:---:|:---:|:---|"
+        "| Pos | Modelo | Estado / Puntuación | Modo | Iteraciones | Tokens Sesión | Velocidad Media | Tiempo Total | Archivo Generado |",
+        "|:---:|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---|"
     ]
 
 
+    rel_dir = "arena_v2" if ARENA_TRACK == "v2" else "arena"
     for idx, r in enumerate(results, 1):
         m_short = r["model"][:28]
         speed_str = f"{r.get('speed', 0):.2f} t/s" if r.get('speed', 0) > 0 else "N/A"
@@ -1274,14 +1794,15 @@ def print_and_save_leaderboard(results):
         score_colored = c_red(padded_score) if is_disq else c_yellow(padded_score)
         iters_str = str(r.get("iterations", 1))
         tokens_str = f"{r.get('tokens', 0):,}"
+        mode_str = str(r.get("mode", "loop"))
 
 
         print(f"{idx:<4} | {m_short:<30} | {score_colored} | {iters_str:<5} | {tokens_str:<9} | {c_green(f'{speed_str:<11}')} | {time_str:<8}")
 
 
-        rel_path = f"benchmarks/arena/{Path(r['out_file']).parent.name}/snake.html"
+        rel_path = f"benchmarks/{rel_dir}/{Path(r['out_file']).parent.name}/snake.html"
         md_score = f"🚫 **DESCALIFICADO (0/100)** — {r.get('disqualified_reason', 'Bucle repetitivo')}" if is_disq else f"**{r['score']}/100**"
-        md_lines.append(f"| {idx} | **{r['model']}** | {md_score} | {iters_str} | {tokens_str} | {speed_str} | {time_str} | [{Path(r['out_file']).name}]({rel_path}) |")
+        md_lines.append(f"| {idx} | **{r['model']}** | {md_score} | {mode_str} | {iters_str} | {tokens_str} | {speed_str} | {time_str} | [{Path(r['out_file']).name}]({rel_path}) |")
 
 
     print(c_blue("╚════════════════════════════════════════════════════════════════════════════════════════════════╝\n"))
@@ -1293,15 +1814,40 @@ def print_and_save_leaderboard(results):
     print(c_green(f"📊 Tabla guardada en Markdown: {md_file}"))
 
 
+def resolve_arena_mode_runner(mode_opt: str | None, track: str = "v2") -> str:
+    """Resolve user/CLI mode selection into canonical runner: 'pi', 'loop', or 'single'."""
+    raw = (mode_opt or "").strip().lower()
+    if raw in ("pi", "agent", "v2"):
+        return "pi"
+    if raw in ("loop", "tdd"):
+        return "loop"
+    if raw in ("3", "single", "single-shot"):
+        return "single"
+    if track == "v2":
+        if raw in ("", "1"):
+            return "pi"
+        if raw == "2":
+            return "loop"
+        return "pi"
+    # Legacy v1 ordering
+    if raw == "2":
+        return "pi"
+    return "loop"
+
+
 def main():
     import argparse
-    parser = argparse.ArgumentParser(description="AI Arena: Torneo de Modelos Locales")
+    parser = argparse.ArgumentParser(description="AI Arena v2: Torneo de Modelos Locales")
     parser.add_argument("--model", type=str, default=None, help="Nombre o substring del modelo a evaluar")
-    parser.add_argument("--mode", type=str, choices=["1", "2", "3"], default=None, help="1=Loop Engineering, 2=Pi Agent, 3=Single-Shot")
+    parser.add_argument("--mode", type=str, choices=["1", "2", "3", "pi", "loop", "single"], default=None, help="En v2: 1/pi=Agente Pi real [default], 2/loop=Loop TDD, 3/single=Single-Shot")
+    parser.add_argument("--track", type=str, choices=["v2", "v1"], default="v2", help="Track de Arena (v2=Real Agent + Chrome CDP [default], v1=legacy)")
+    parser.add_argument("--max-tokens", type=int, default=MAX_TEST_TOKEN_BUDGET, help="Presupuesto máximo de tokens por sesión (0 = ilimitado estilo TUI [default])")
     parser.add_argument("--all", action="store_true", help="Correr todos los modelos instalados")
     parser.add_argument("--pending", "--sin-benchmark", "--untested", action="store_true", help="Correr únicamente modelos que no tienen benchmark")
     parser.add_argument("--completed", "--con-benchmark", action="store_true", help="Correr únicamente modelos que ya tienen benchmark")
     args = parser.parse_args()
+
+    set_arena_track(args.track)
 
 
     models = find_available_models()
@@ -1325,7 +1871,7 @@ def main():
 
 
     selected_models = []
-    mode_opt = args.mode or "1"
+    mode_opt = args.mode
 
 
     if args.all:
@@ -1349,7 +1895,7 @@ def main():
             sys.exit(1)
     else:
         print(c_blue("╭──────────────────────────────────────────────────────────────╮"))
-        print(c_blue("│") + c_yellow(" ⚔️  AI-CLI ARENA: TORNEO DE MODELOS & BENCHMARK HARNESS      ") + c_blue("│"))
+        print(c_blue("│") + c_yellow(f" ⚔️  AI-CLI ARENA {ARENA_TRACK.upper()}: TORNEO DE MODELOS & BENCHMARK HARNESS   ") + c_blue("│"))
         print(c_blue("╰──────────────────────────────────────────────────────────────╯"))
 
 
@@ -1426,28 +1972,37 @@ def main():
             sys.exit(1)
 
 
-        print(c_yellow("\nModos de Harness de Evaluación:"))
-        print(f"  1) {c_green('🔄 Loop Engineering Harness')} (Auto-testing iterativo TDD, 100k budget, auto-compaction) [RECOMENDADO]")
-        print(f"  2) {c_cyan('🥧 Pi Coding Agent Harness')} (Agente Pi con herramientas completas de archivo y shell)")
-        print(f"  3) {c_yellow('⚡ Single-Shot')} (1 pasada directa)")
+        track_desc = "Agente real Pi + Chrome CDP + DOM estricto" if ARENA_TRACK == "v2" else "Legacy v1"
+        print(c_yellow(f"\nModos de Harness — ARENA {ARENA_TRACK.upper()} ({track_desc}):"))
+        if ARENA_TRACK == "v2":
+            print(f"  1) {c_green('🥧 Arena V2 Real Agent Harness (Pi Coding Agent)')} (Edición quirúrgica read/edit/write + verify_snake.py Chrome CDP, budget ∞) [DEFAULT / RECOMENDADO]")
+            print(f"  2) {c_cyan('🔄 Loop Engineering TDD')} (Re-generación completa por iteración, budget ∞, fallback sin tools)")
+            print(f"  3) {c_yellow('⚡ Single-Shot')} (1 pasada directa evaluada con Chrome CDP + DOM)")
+        else:
+            print(f"  1) {c_green('🔄 Loop Engineering Harness')} (Auto-testing iterativo TDD, 100k budget, auto-compaction) [RECOMENDADO v1]")
+            print(f"  2) {c_cyan('🥧 Pi Coding Agent Harness')} (Agente Pi con edit/write/bash + verify_snake.py)")
+            print(f"  3) {c_yellow('⚡ Single-Shot')} (1 pasada directa)")
 
 
         mode_opt = input("\nElige el modo [1/2/3, Enter=1]: ").strip()
-        if not mode_opt: mode_opt = "1"
+        if not mode_opt:
+            mode_opt = "1"
 
 
+    runner_kind = resolve_arena_mode_runner(mode_opt, track=ARENA_TRACK)
     results = []
     for m in selected_models:
-        if mode_opt == "2":
-            res = run_pi_agent_benchmark(m)
-        elif mode_opt == "3":
+        if runner_kind == "pi":
+            res = run_pi_agent_benchmark(m, max_session_tokens=args.max_tokens)
+        elif runner_kind == "single":
             res = run_single_shot_benchmark(m)
         else:
-            res = run_loop_engineering_benchmark(m)
-
+            res = run_loop_engineering_benchmark(m, max_session_tokens=args.max_tokens)
 
         if res:
             results.append(res)
+        if isinstance(res, dict) and res.get("interrupted"):
+            break
 
 
     print_and_save_leaderboard(results)

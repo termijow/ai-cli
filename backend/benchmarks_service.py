@@ -15,8 +15,18 @@ from gguf_utils import (
     split_base_stem,
 )
 
-ARENA_DIR = PROJECT_ROOT / "benchmarks" / "arena"
+ARENA_V1_DIR = PROJECT_ROOT / "benchmarks" / "arena"
+ARENA_V2_DIR = PROJECT_ROOT / "benchmarks" / "arena_v2"
+ARENA_DIR = ARENA_V2_DIR
 MODELS_DIR = PROJECT_ROOT / "models"
+
+
+def _resolve_arena_dir(track: str = "v2") -> tuple[str, Path]:
+    norm = "v1" if str(track).strip().lower() == "v1" else "v2"
+    target = ARENA_V1_DIR if norm == "v1" else ARENA_V2_DIR
+    if norm == "v2":
+        target.mkdir(parents=True, exist_ok=True)
+    return norm, target
 
 
 def find_installed_models():
@@ -33,18 +43,23 @@ def find_installed_models():
         found.append(f)
     return sorted(found, key=lambda x: x.name)
 
-USER_RATINGS_FILE = ARENA_DIR / "user_ratings.json"
+USER_RATINGS_FILE = ARENA_V2_DIR / "user_ratings.json"
 
-def load_user_ratings() -> Dict[str, Any]:
-    if USER_RATINGS_FILE.exists():
+def load_user_ratings(track: str = "v2") -> Dict[str, Any]:
+    _, arena_dir = _resolve_arena_dir(track)
+    ratings_file = arena_dir / "user_ratings.json"
+    if ratings_file.exists():
         try:
-            return json.loads(USER_RATINGS_FILE.read_text(encoding="utf-8"))
+            return json.loads(ratings_file.read_text(encoding="utf-8"))
         except Exception:
             pass
     return {}
 
-def save_user_rating(model_id: str, stars: int, playable: Optional[bool] = None, review: Optional[str] = None, user_rank: Optional[str] = None) -> Dict[str, Any]:
-    ratings = load_user_ratings()
+def save_user_rating(model_id: str, stars: int, playable: Optional[bool] = None, review: Optional[str] = None, user_rank: Optional[str] = None, track: str = "v2") -> Dict[str, Any]:
+    _, arena_dir = _resolve_arena_dir(track)
+    arena_dir.mkdir(parents=True, exist_ok=True)
+    ratings_file = arena_dir / "user_ratings.json"
+    ratings = load_user_ratings(track=track)
     clean_id = model_id.lower().replace(".gguf", "")
 
     # Match existing key
@@ -88,7 +103,7 @@ def save_user_rating(model_id: str, stars: int, playable: Optional[bool] = None,
     entry["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     ratings[target_key] = entry
 
-    USER_RATINGS_FILE.write_text(json.dumps(ratings, indent=2, ensure_ascii=False), encoding="utf-8")
+    ratings_file.write_text(json.dumps(ratings, indent=2, ensure_ascii=False), encoding="utf-8")
     return entry
 
 
@@ -277,16 +292,17 @@ USER_FEEDBACK_MAP = {
 
 
 
-def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str = "", status: str = "all") -> Dict[str, Any]:
-    if not ARENA_DIR.exists():
-        return {"total": 0, "benchmarks": [], "pending": [], "summary": {}}
+def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str = "", status: str = "all", track: str = "v2") -> Dict[str, Any]:
+    norm_track, arena_dir = _resolve_arena_dir(track)
+    if not arena_dir.exists():
+        return {"total": 0, "benchmarks": [], "pending": [], "summary": {"track": norm_track}}
 
     items = []
     total_playable = 0
     benchmarked_folder_names = set()
-    user_ratings = load_user_ratings()
+    user_ratings = load_user_ratings(track=norm_track)
 
-    for folder in ARENA_DIR.iterdir():
+    for folder in arena_dir.iterdir():
         if not folder.is_dir():
             continue
         snake_file = folder / "snake.html"
@@ -315,8 +331,8 @@ def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str =
                 matched_rating = v
                 break
 
-        # 2. Fall back to USER_FEEDBACK_MAP
-        if not matched_rating:
+        # 2. Fall back to legacy USER_FEEDBACK_MAP only on v1
+        if not matched_rating and norm_track == "v1":
             for k, v in USER_FEEDBACK_MAP.items():
                 if k in f_lower or f_lower in k:
                     matched_rating = v
@@ -364,6 +380,9 @@ def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str =
         entry = {
             "id": folder.name,
             "model": folder.name,
+            "track": norm_track,
+            "mode": stats.get("mode", "loop"),
+            "harness_version": stats.get("harness_version", norm_track),
             "score": score,
             "disqualified": is_disqualified,
             "disqualified_reason": disqualified_reason,
@@ -476,14 +495,54 @@ def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str =
 
     pending_items.sort(key=lambda x: x["model"].lower())
 
+    valid_completed = sorted(
+        [b for b in items if not b.get("disqualified")],
+        key=lambda x: (x.get("score") or 0, x.get("stars") or 0, x.get("speed_tps") or 0),
+        reverse=True,
+    )
+    if norm_track == "v1":
+        top_overall = "Qwen 3.6 35B A3B (UD-IQ2_XXS)"
+        top_overall_sub = "Puntuación: 95/100 | Calificación: 10/10"
+        top_small = "NVIDIA Nemotron 3.5 Bolt E4B (DFlash MTP)"
+        top_small_sub = "100/100 Pts | 30.97 t/s con DFlash MTP"
+        top_third = "Gemma 4 E4B (UD-Q6_K_XL)"
+        top_third_sub = "100/100 Pts | Mejor jugabilidad pequeña"
+    else:
+        top_item = valid_completed[0] if valid_completed else None
+        top_overall = top_item["model"] if top_item else "Pendiente de ejecutar"
+        top_overall_sub = (
+            f"Score: {top_item['score']}/100 | {top_item['speed_tps']:.1f} t/s"
+            if top_item
+            else "Harness real Chrome CDP + DOM estricto listo"
+        )
+        small_items = [
+            b for b in valid_completed
+            if any(k in b["model"].lower() for k in ("e4b", "e2b", "0.8b", "1.7b", "tiny", "2b"))
+        ]
+        sm = small_items[0] if small_items else None
+        top_small = sm["model"] if sm else "Pendiente de ejecutar"
+        top_small_sub = (
+            f"Score: {sm['score']}/100 | {sm['speed_tps']:.1f} t/s"
+            if sm
+            else "Sin compactos evaluados aún en v2"
+        )
+        fastest = max(valid_completed, key=lambda x: x.get("speed_tps") or 0) if valid_completed else None
+        top_third = f"{fastest['speed_tps']:.1f} tok/s" if fastest and fastest.get("speed_tps") else "Alcancía Activa"
+        top_third_sub = fastest["model"] if fastest and fastest.get("speed_tps") else "Todos los tokens Arena v2 -> ai savings"
+
     summary = {
+        "track": norm_track,
         "total_models": len(items) + len(pending_items),
         "total_benchmarked": len(items),
         "total_pending": len(pending_items),
         "total_playable": total_playable,
-        "top_overall": "Qwen 3.6 35B A3B (UD-IQ2_XXS)",
-        "top_small": "NVIDIA Nemotron 3.5 Bolt E4B (DFlash MTP)",
-        "top_small_user_choice": "Gemma 4 E4B (UD-Q6_K_XL)",
+        "top_overall": top_overall,
+        "top_overall_sub": top_overall_sub,
+        "top_small": top_small,
+        "top_small_sub": top_small_sub,
+        "top_third": top_third,
+        "top_third_sub": top_third_sub,
+        "top_small_user_choice": top_third,
         "hardware": "AMD Radeon RX 6600 (8 GB VRAM)"
     }
 
@@ -513,15 +572,16 @@ def get_all_benchmarks(sort_by: str = "score", order: str = "desc", query: str =
     }
 
 
-def get_model_preview_html(model_name: str) -> Optional[str]:
+def get_model_preview_html(model_name: str, track: str = "v2") -> Optional[str]:
 
-    target_dir = ARENA_DIR / model_name
+    _, arena_dir = _resolve_arena_dir(track)
+    target_dir = arena_dir / model_name
 
-    if not target_dir.exists():
+    if not target_dir.exists() and arena_dir.exists():
 
         # Match by case-insensitive or substring
 
-        for f in ARENA_DIR.iterdir():
+        for f in arena_dir.iterdir():
 
             if f.is_dir() and model_name.lower() in f.name.lower():
 
@@ -1697,9 +1757,13 @@ def render_benchmark_dashboard_html() -> str:
 
       <div class="header-links">
 
+        <button class="filter-btn active" id="trackBtnV2" data-track="v2" onclick="switchTrack('v2')">⚔️ Arena v2 (Real CDP)</button>
+
+        <button class="filter-btn" id="trackBtnV1" data-track="v1" onclick="switchTrack('v1')">📜 Arena v1 (Legacy)</button>
+
         <a href="/" class="btn">💻 Volver a AI Studio</a>
 
-        <a href="/api/benchmarks?sort_by=score&order=desc" target="_blank" class="btn">🔌 JSON API</a>
+        <a href="/api/benchmarks?track=v2&sort_by=score&order=desc" id="jsonApiLink" target="_blank" class="btn">🔌 JSON API</a>
 
       </div>
 
@@ -1715,29 +1779,29 @@ def render_benchmark_dashboard_html() -> str:
 
         <div class="kpi-label">🏆 Top 1 Absoluto</div>
 
-        <div class="kpi-val" style="color:#fbbf24;">Qwen 3.6 35B</div>
+        <div class="kpi-val" id="kpiTopOverall" style="color:#fbbf24;">--</div>
 
-        <div class="kpi-sub">Puntuación: 95/100 | Calificación: 10/10</div>
-
-      </div>
-
-      <div class="kpi-card">
-
-        <div class="kpi-label">⚡ Top 1 Compacto (E4B)</div>
-
-        <div class="kpi-val" style="color:#10b981;">Nemotron 3.5 Bolt</div>
-
-        <div class="kpi-sub">100/100 Pts | 30.97 t/s con DFlash MTP</div>
+        <div class="kpi-sub" id="kpiTopOverallSub">--</div>
 
       </div>
 
       <div class="kpi-card">
 
-        <div class="kpi-label">🌟 Top 2 Compacto Favorito</div>
+        <div class="kpi-label">⚡ Top Compacto</div>
 
-        <div class="kpi-val" style="color:#06b6d4;">Gemma 4 E4B</div>
+        <div class="kpi-val" id="kpiTopSmall" style="color:#10b981;">--</div>
 
-        <div class="kpi-sub">100/100 Pts | Mejor jugabilidad pequeña</div>
+        <div class="kpi-sub" id="kpiTopSmallSub">--</div>
+
+      </div>
+
+      <div class="kpi-card">
+
+        <div class="kpi-label">🌟 Referencia Velocidad / Fav</div>
+
+        <div class="kpi-val" id="kpiTopThird" style="color:#06b6d4;">--</div>
+
+        <div class="kpi-sub" id="kpiTopThirdSub">--</div>
 
       </div>
 
@@ -1911,14 +1975,24 @@ def render_benchmark_dashboard_html() -> str:
     let rawBenchmarks = [];
     let rawPending = [];
     let rawSummary = {};
+    let activeTrack = 'v2';
     let activeFilter = 'completed';
     let currentView = 'cards';
+
+    function switchTrack(track) {
+      activeTrack = (track === 'v1') ? 'v1' : 'v2';
+      document.getElementById('trackBtnV2').classList.toggle('active', activeTrack === 'v2');
+      document.getElementById('trackBtnV1').classList.toggle('active', activeTrack === 'v1');
+      const jsonLink = document.getElementById('jsonApiLink');
+      if (jsonLink) jsonLink.href = `/api/benchmarks?track=${activeTrack}&sort_by=score&order=desc`;
+      loadData();
+    }
 
     async function loadData() {
       try {
         const sortVal = document.getElementById('sortSelect').value;
         const [sortBy, order] = sortVal.split('_');
-        const res = await fetch(`/api/benchmarks?sort_by=${sortBy}&order=${order}`);
+        const res = await fetch(`/api/benchmarks?track=${activeTrack}&sort_by=${sortBy}&order=${order}`);
         const data = await res.json();
         rawBenchmarks = data.benchmarks || [];
         rawPending = data.pending || [];
@@ -1927,6 +2001,20 @@ def render_benchmark_dashboard_html() -> str:
         const total = rawSummary.total_models || (rawBenchmarks.length + rawPending.length);
         const benchmarked = rawSummary.total_benchmarked || rawBenchmarks.length;
         const pending = rawSummary.total_pending || rawPending.length;
+
+        document.getElementById('kpiTopOverall').innerText = rawSummary.top_overall || 'Pendiente';
+        document.getElementById('kpiTopOverallSub').innerText = rawSummary.top_overall_sub || '';
+        document.getElementById('kpiTopSmall').innerText = rawSummary.top_small || 'Pendiente';
+        document.getElementById('kpiTopSmallSub').innerText = rawSummary.top_small_sub || '';
+        document.getElementById('kpiTopThird').innerText = rawSummary.top_third || '--';
+        document.getElementById('kpiTopThirdSub').innerText = rawSummary.top_third_sub || '';
+
+        if (activeTrack === 'v2' && benchmarked === 0 && pending > 0 && activeFilter === 'completed') {
+          activeFilter = 'pending';
+          document.querySelectorAll('[data-filter]').forEach(b => b.classList.remove('active'));
+          const pBtn = document.querySelector('[data-filter="pending"]');
+          if (pBtn) pBtn.classList.add('active');
+        }
 
         document.getElementById('kpiPlayableRate').innerHTML = `<span style="color:#10b981;">${benchmarked}</span> / ${total} <span style="font-size:12px; color:var(--text-sub);">(${pending} pendientes)</span>`;
         const hwSub = document.getElementById('kpiHardwareSub');
@@ -1990,7 +2078,7 @@ def render_benchmark_dashboard_html() -> str:
       }
       applyFilterAndRender();
       try {
-        await fetch(`/api/benchmarks/${modelId}/rating`, {
+        await fetch(`/api/benchmarks/${modelId}/rating?track=${activeTrack}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ stars: stars })
@@ -2006,7 +2094,7 @@ def render_benchmark_dashboard_html() -> str:
       target.playable = !target.playable;
       applyFilterAndRender();
       try {
-        await fetch(`/api/benchmarks/${modelId}/rating`, {
+        await fetch(`/api/benchmarks/${modelId}/rating?track=${activeTrack}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ stars: target.stars || 3, playable: target.playable })
@@ -2024,7 +2112,7 @@ def render_benchmark_dashboard_html() -> str:
         if (target) target.user_review = newRev.trim();
         applyFilterAndRender();
         try {
-          await fetch(`/api/benchmarks/${modelId}/rating`, {
+          await fetch(`/api/benchmarks/${modelId}/rating?track=${activeTrack}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ stars: (target ? target.stars : 3), review: newRev.trim() })
@@ -2036,7 +2124,8 @@ def render_benchmark_dashboard_html() -> str:
     }
 
     function copyCliCommand(modelId) {
-      const cmd = `ai-arena --model ${modelId}`;
+      const trackFlag = (activeTrack === 'v1') ? ' --track v1' : '';
+      const cmd = `ai-arena --model ${modelId}${trackFlag}`;
       navigator.clipboard.writeText(cmd);
       alert(`Comando copiado al portapapeles:\n${cmd}`);
     }
@@ -2239,7 +2328,7 @@ def render_benchmark_dashboard_html() -> str:
     }
 
     function openGameModal(model) {
-      const url = `/api/benchmarks/${model}/preview`;
+      const url = `/api/benchmarks/${model}/preview?track=${activeTrack}`;
       document.getElementById('modalModelName').innerText = model;
       document.getElementById('modalOpenExternal').href = url;
       document.getElementById('gameIframe').src = url;
@@ -2254,9 +2343,9 @@ def render_benchmark_dashboard_html() -> str:
     document.getElementById('searchInput').addEventListener('input', applyFilterAndRender);
     document.getElementById('sortSelect').addEventListener('change', loadData);
 
-    document.querySelectorAll('.filter-btn').forEach(btn => {
+    document.querySelectorAll('.filter-group .filter-btn[data-filter]').forEach(btn => {
       btn.addEventListener('click', (e) => {
-        document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.filter-group .filter-btn[data-filter]').forEach(b => b.classList.remove('active'));
         e.target.classList.add('active');
         activeFilter = e.target.dataset.filter;
         applyFilterAndRender();
@@ -2294,7 +2383,7 @@ def render_benchmark_dashboard_html() -> str:
     });
 
     loadData();
-  </script></script>
+  </script>
 </body>
 
 </html>

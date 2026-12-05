@@ -15,4 +15,12 @@ set "OPENAI_API_KEY=local"
 set "PATH=C:\Program Files\nodejs;C:\Users\USUARIO\AppData\Roaming\npm;%PATH%"
 
 pi %*
+set "PI_RC=%ERRORLEVEL%"
+
+set "PYTHON_EXE=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+if not exist "%PYTHON_EXE%" set "PYTHON_EXE=python"
+if exist "%~dp0ai-sync-savings.py" (
+    "%PYTHON_EXE%" "%~dp0ai-sync-savings.py" --quiet >nul 2>&1
+)
+exit /b %PI_RC%
 endlocal

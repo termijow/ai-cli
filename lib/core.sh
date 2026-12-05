@@ -207,64 +207,91 @@ call_llm_robust() {
 
     # Sistema de registro de ahorro económico
     # Pricing de referencia: Claude Fable 5 (Input: $10/1M tokens [$0.0000100], Output: $50/1M tokens [$0.0000500])
-    local prompt_tokens=$(jq -r '.usage.prompt_tokens // 0' "$tmp_res" 2>/dev/null)
-    local completion_tokens=$(jq -r '.usage.completion_tokens // 0' "$tmp_res" 2>/dev/null)
+    local prompt_tokens=$(jq -r '.usage.prompt_tokens // 0' "$tmp_res" 2>/dev/null | tr -d '\r\n')
+    local completion_tokens=$(jq -r '.usage.completion_tokens // 0' "$tmp_res" 2>/dev/null | tr -d '\r\n')
+    prompt_tokens="${prompt_tokens:-0}"
+    completion_tokens="${completion_tokens:-0}"
 
     local prompt_cost=$(calc_float "$prompt_tokens * 0.0000100" "%.4f")
     local output_cost=$(calc_float "$completion_tokens * 0.0000500" "%.4f")
     local total_saving=$(calc_float "($prompt_tokens * 0.0000100) + ($completion_tokens * 0.0000500)" "%.4f")
-    
-    local savings_file="$HOME/.ai_cli_savings"
-    if [[ ! -f "$savings_file" ]]; then
-        echo "0.00" > "$savings_file"
-    fi
-    local current_savings=$(cat "$savings_file" 2>/dev/null || echo "0.00")
-    local new_savings
-    new_savings=$(calc_float "$current_savings + $total_saving" "%.2f")
-    echo "$new_savings" > "$savings_file"
+    local query_type="${query_type:-code}"
+    local active_model="${MODEL_FILE:-local}"
+    local new_savings=""
 
-    # --- Actualización a la base de datos SQLite ---
-    local db_file="$HOME/.ai_cli_db.db"
-    if [[ -n "$db_file" && -f "$db_file" ]]; then
-        # Insertar registro de uso en la base de datos
-        run_sqlite "$db_file" "INSERT INTO usage_logs (input_tokens, output_tokens, input_cost, output_savings, total_savings) 
-            VALUES ($prompt_tokens, $completion_tokens, $prompt_cost, $output_cost, $new_savings);" 2>/dev/null || true
+    local py_bin="${PYTHON_CMD:-}"
+    if [[ -z "$py_bin" ]]; then
+        if [[ -x "$PROJECT_ROOT/venv/Scripts/python.exe" ]]; then
+            py_bin="$PROJECT_ROOT/venv/Scripts/python.exe"
+        elif [[ -x "$PROJECT_ROOT/venv/bin/python" ]]; then
+            py_bin="$PROJECT_ROOT/venv/bin/python"
+        elif command -v python3 >/dev/null 2>&1; then
+            py_bin="python3"
+        elif command -v python >/dev/null 2>&1; then
+            py_bin="python"
+        fi
+    fi
+
+    if [[ -n "$py_bin" && -f "$PROJECT_ROOT/lib/savings_tracker.py" ]]; then
+        local tracker_lib="$PROJECT_ROOT/lib"
+        if [[ "$py_bin" == *.exe ]] && command -v cygpath >/dev/null 2>&1; then
+            tracker_lib="$(cygpath -w "$tracker_lib")"
+        fi
+        new_savings=$(AI_LIB_DIR="$tracker_lib" "$py_bin" -c '
+import os, sys
+sys.path.insert(0, os.environ["AI_LIB_DIR"])
+from savings_tracker import record_usage
+res = record_usage(int(sys.argv[1]), int(sys.argv[2]), query_type=sys.argv[3], model=sys.argv[4])
+print(f"{res.get(\"total_savings\", 0.0):.2f}")
+' "$prompt_tokens" "$completion_tokens" "$query_type" "$active_model" 2>/dev/null | tr -d '\r\n')
+    fi
+
+    if [[ -z "$new_savings" ]]; then
+        local savings_file="$HOME/.ai_cli_savings"
+        if [[ ! -f "$savings_file" ]]; then
+            echo "0.00" > "$savings_file"
+        fi
+        local current_savings=$(tr -d '\r\n' < "$savings_file" 2>/dev/null)
+        current_savings="${current_savings:-0.00}"
+        local exact_savings=$(calc_float "$current_savings + $total_saving" "%.4f")
+        new_savings=$(calc_float "$exact_savings" "%.2f")
+        echo "$new_savings" > "$savings_file"
+
+        # --- Actualización a la base de datos SQLite ---
+        local db_file="$HOME/.ai_cli_db.db"
+        if [[ -n "$db_file" && -f "$db_file" ]]; then
+            run_sqlite "$db_file" "INSERT INTO usage_logs (input_tokens, output_tokens, input_cost, output_savings, total_savings) 
+                VALUES ($prompt_tokens, $completion_tokens, $prompt_cost, $output_cost, $exact_savings);" 2>/dev/null || true
+        fi
+
+        # --- Historial de consultas ---
+        local history_dir="$HOME/.ai_cli_history"
+        local history_file="$history_dir/queries.jsonl"
+        local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+        mkdir -p "$history_dir"
+
+        local json_entry
+        json_entry=$(jq -nc \
+            --arg ts "$timestamp" \
+            --arg qt "$query_type" \
+            --argjson pt "$prompt_tokens" \
+            --argjson ct "$completion_tokens" \
+            --argjson sv "$total_saving" \
+            --argjson tsv "$new_savings" \
+            '{"timestamp":$ts, "query_type":$qt, "prompt_tokens":$pt, "completion_tokens":$ct, "savings":$sv, "total_savings":$tsv}' 2>/dev/null)
+
+        if [[ -z "$json_entry" ]]; then
+            json_entry="{\"timestamp\":\"$timestamp\",\"query_type\":\"$query_type\",\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":$completion_tokens,\"savings\":$total_saving,\"total_savings\":$new_savings}"
+        fi
+        echo "$json_entry" >> "$history_file"
+
+        local MAX_HISTORY=200
+        if [[ -f "$history_file" ]]; then
+            tail -n "$MAX_HISTORY" "$history_file" > "${history_file}.tmp" 2>/dev/null && mv "${history_file}.tmp" "$history_file"
+        fi
     fi
 
     echo -e "\033[0;32m💸 Ahorro vs Claude Fable 5 en esta consulta: \$${total_saving} USD | Total acumulado: \$${new_savings} USD\033[0m" >&2
-
-    # --- Historial de consultas ---
-    local history_dir="$HOME/.ai_cli_history"
-    local history_file="$history_dir/queries.jsonl"
-    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
-    local query_type="${query_type:-code}"
-    
-    # Crear directorio de historial si no existe
-    mkdir -p "$history_dir"
-
-    # Agregar entrada al historial en formato JSONL (1 línea por consulta)
-    local json_entry
-    json_entry=$(jq -nc \
-        --arg ts "$timestamp" \
-        --arg qt "$query_type" \
-        --argjson pt "$prompt_tokens" \
-        --argjson ct "$completion_tokens" \
-        --argjson sv "$total_saving" \
-        --argjson tsv "$new_savings" \
-        '{"timestamp":$ts, "query_type":$qt, "prompt_tokens":$pt, "completion_tokens":$ct, "savings":$sv, "total_savings":$tsv}' 2>/dev/null)
-    
-    if [[ -z "$json_entry" ]]; then
-        json_entry="{\"timestamp\":\"$timestamp\",\"query_type\":\"$query_type\",\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":$completion_tokens,\"savings\":$total_saving,\"total_savings\":$new_savings}"
-    fi
-    echo "$json_entry" >> "$history_file"
-
-    # Rotación: mantener las últimas 50 consultas
-    local MAX_HISTORY=50
-    if [[ -f "$history_file" ]]; then
-        tail -n "$MAX_HISTORY" "$history_file" > "${history_file}.tmp" 2>/dev/null && mv "${history_file}.tmp" "$history_file"
-    fi
-
-    # --- Fin Historial ---
 
     rm -f "$tmp_res"
 

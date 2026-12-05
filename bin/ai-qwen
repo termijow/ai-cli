@@ -26,4 +26,14 @@ if ! curl -sf "http://localhost:${PORT}/health" > /dev/null 2>&1; then
     [[ "$ans" != "s" && "$ans" != "S" ]] && exit 1
 fi
 
-exec qwen "$@"
+qwen "$@"
+rc=$?
+
+if [[ -f "$PROJECT_ROOT/bin/ai-sync-savings.py" ]]; then
+    py_sync="python"
+    [[ -x "$PROJECT_ROOT/venv/Scripts/python.exe" ]] && py_sync="$PROJECT_ROOT/venv/Scripts/python.exe"
+    [[ -x "$PROJECT_ROOT/venv/bin/python" ]] && py_sync="$PROJECT_ROOT/venv/bin/python"
+    "$py_sync" "$PROJECT_ROOT/bin/ai-sync-savings.py" --quiet 2>/dev/null || true
+fi
+
+exit "$rc"

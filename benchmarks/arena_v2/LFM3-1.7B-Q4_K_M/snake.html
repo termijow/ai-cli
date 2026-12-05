@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Snake Arcade Retro Cyberpunk</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:#0a0a1a;overflow:hidden;font-family:'Courier New',monospace}
+  #game-container{position:relative;width:480px;height:480px;display:flex;justify-content:center;align-items:center}
+  canvas{display:block;border:2px solid #0ff;box-shadow:0 0 12px #0ff,inset 0 0 4px #000}
+  .screen{position:absolute;top:0;left:0;width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;background:rgba(5,5,20,0.8);border-radius:8px}
+  .screen h1{color:#ff00ff;text-shadow:0 0 6px #ff00ff;font-size:2rem;margin-bottom:10px}
+  .screen p{color:#fff;font-size:1.1rem;margin-bottom:20px}
+  .screen button{padding:12px 32px;border:2px solid #0ff;color:#fff:cursor:pointer;font-family:monospace;font-size:1.3rem}
+  #hud{position:absolute;top:10px;left:50%;transform:translateX(-50%);font-size:1.4rem;color:#0ff}
+</style>
+</head>
+<body>
+<div id="game-container">
+  <div id="startScreen" class="screen">
+    <h1>SNAKE ARCADE RETRO CYBERPUNK</h1>
+    <p>¡Presiona Iniciar para empezar!</p>
+    <button id="startBtn">Iniciar</button>
+  </div>
+  <canvas id="gameCanvas" width="480" height="480"></canvas>
+  <div id="hud">
+    <span id="scoreVal">0</span> Puntos<br>
+    <span id="highScoreVal">--</span> Mejor<br>
+    <button id="pauseBtn" class="pause-btn">Pausa /</button>
+  </div>
+  <div id="gameOverScreen" class="screen hidden">
+    <h1>GAME OVER</h1>
+    <p id="finalScore"></p>
+    <button id="restartBtn">Reiniciar</button>
+  </div>
+</div>
+
+<script>
+(function(){
+ const canvas=document.getElementById('gameCanvas');
+ const ctx=canvas.getContext('2d');
+ const scoreEl=document.getElementById('scoreVal');
+ const highScoreEl=document.getElementById('highScoreVal');
+ const startBtn=document.getElementById('startBtn');
+ const pauseBtn=document.getElementById('pauseBtn');
+ const gameOverScreen=document.getElementById('gameOverScreen');
+ const finalScoreEl=document.getElementById('finalScore');
+
+ let score=0;
+ let highScore=0;
+ let direction='right';
+ let food={x:50,y:50};
+ let snake=[{x:10},{x:9}];
+ let particles=[]; // {x,y,vx,vy,life}
+ let audioCtx=null;
+ let gameLoop=requestAnimationFrame; // placeholder
+
+ document.addEventListener('touchstart', e=>{
+  const t={x:e.touches[0].clientX, y:e.touches[0].clientY};
+  canvas.addEventListener('touchmove', m=>{ if(!isTouchDown){ isTouchDown=false; touchStartX=t.x; touchStartY=t.y; touchEndX=m.touches[0].clientX; touchEndY=m.touches[0].clientY; } });
+  canvas.addEventListener('touchend', e=>{
+    document.removeEventListener('touchmove');
+    isTouchDown=true;
+    const t={x:e.touches[0].clientX, y:e.touches[0].clientY};
+    if(t.x>480-t.x && t.y<0) direction='right';
+    else if(t.x<t.x+? ) { /* fallback */ }
+    // simple: right when x>240 and moving down
+  });
+ },{passive:false});
+ });
+
+ document.addEventListener('keydown', e=>{
+  switch(e.key){
+    case 'ArrowUp':case 'w': direction='up'; break;
+    case 'ArrowDown':case 's': direction='down'; break;
+    case 'ArrowLeft':case 'a': direction='left'; break;
+    case 'ArrowRight':case 'd': direction='right'; break;
+    case 'P':case 'Space':
+      if(gameOverScreen.classList.contains('hidden')){ startGame(); }
+      else { pauseGame(); }
+  }
+ });
+ document.addEventListener('keyup', e=>{});
+
+ let isTouchDown=false, touchStartX=0,touchStartY=0;
+
+ function getDirFromTouch(tx,ty){
+   // simple heuristic
+   if(ty<0 && tx>0) return 'right';
+   if(ty<0 && tx<480-tx) return 'left';
+   if(ty>0 && tx<480-tx) return 'down';
+   if(ty>0 && tx<t.x+? ) return 'up'; // placeholder
+   return 'up';
+ }
+ 
+ function startGame(){
+  document.querySelectorAll('.screen').forEach(s=>s.classList.add('hidden'));
+  gameOverScreen.classList.add('hidden');
+  score=highScore=0;
+  direction='right';
+  snake=[{x:10},{x:9}];
+  food={x:50,y:50};
+  particles=[]; audioCtx=null;
+  generateFood();
+  updateHUD();
+  requestAnimationFrame(gameLoop);
+ }
+ 
+ function pauseGame(){
+  if(gameOverScreen.classList.contains('hidden')){
+    document.getElementById('pauseBtn').textContent='Pausa';
+  }
+  gameOverScreen.classList.add('hidden');
+  isPaused=true;
+  setTimeout(()=>{isPaused=false;},1000);
+ }
+ 
+ function resumeGame(){
+  if(gameOverScreen.classList.contains('hidden')){
+    document.getElementById('pauseBtn').textContent='Iniciar';
+  }
+  gameOverScreen.classList.add('hidden');
+  isPaused=false;
+ }
+ let isPaused=false;
+
+ // Input
+ function handleInput(){
+  if(isPaused) return;
+  switch(direction){
+    case 'up': snake[0].y-=1; break;
+    case 'down': snake[0].y+=1; break;
+    case 'left': snake[0].x-=1; break;
+    case 'right': snake[0].x+=1; break;
+  }
+  if(containsCollision(snake)){
+    gameOver();
+    return;
+  }
+  let head={...snake}
+  if(head.x==food.x && head.y==food.y){
+    score++;
+    createParticles(food.x,food.y);
+    setFood();
+    updateHUD();
+  } else {
+    moveSnake();
+  }
+ }
+
+ function moveSnake(){
+   snake.forEach((_,i)=>{
+     if(i>0){ snake[i].x=snake[i-1].x; snake[i].y=snake[i-1].y;}
+   });
+   snake.unshift({x:snake[0].x,y:snake[0].y});
+ }
+
+ function setFood(){
+  do{ food={x:Math.floor(Math.random()*480)+1, y:Math.floor(Math.random()*480)+1}; } while(gameLoop(0));
+ }
+
+ function updateHUD(){
+   scoreEl.textContent=score;
+   highScoreEl.textContent=(highScore===0?'--':highScore);
+ }
+ let isTouchDown=false;
+
+ document.getElementById('pauseBtn').onclick = resumeGame;
+ startBtn.onclick = startGame;
+
+ canvas.addEventListener('touchmove', e=>{
+  if(!isTouchDown){
+    const t={x:e.touches[0].clientX, y:e.touches[0].clientY};
+    isTouchDown=false;
+    touchStartX=t.x; touchStartY=t.y;
+    touchEndX=e.touches[0].clientX; touchEndY=e.touches[0].clientY;
+  }
+ },{passive:false});
+
+ // Game over
+ let finalScoreVal='';
+ function gameOver(){
+   finalScoreVal='Score: '+score;
+   score=0; highScore=Math.max(highScore,score);
+   localStorage.setItem('snake_high',highScore);
+   document.getElementById('finalScore').textContent=finalScoreVal;
+   shake();
+   // particles on death
+   for(let i=0;i<3;i++){
+     let a=Math.random()*2*Math.PI; let v=1.5+Math.random()*1;
+     particles.push({x:food.x-10,y:food.y-10,vx:Math.cos(a)*v,vy:Math.sin(a)*v,life:8});
+   }
+   gameLoop(0);
+ }
+
+ // Restart
+ function restartGame(){
+  startGame();
+ }
+
+ let lastTime=0;
+ function gameLoop(){
+   moveSnake();
+   let dead=false;
+   for(let p of snake){
+     if(p.x<0||p.x>=480||p.y<0||p.y>=480){dead=true;break;}
+   }
+   if(dead){
+     gameOver();
+     return;
+   }
+   // check food eaten
+   let ate=false;
+   for(let p of snake){
+     if(p.x==food.x && p.y==food.y){ ate=true; break; }
+   }
+   if(ate){
+     score++;
+     createParticles(food.x,food.y);
+     setFood();
+   } else {
+     // move food occasionally? not needed
+   }
+   updateHUD();
+   requestAnimationFrame(gameLoop);
+   lastTime=0;
+ }
+
+ function generateFood(){
+   do{ food={x:Math.floor(Math.random()*480)+1, y:Math.floor(Math.random()*480)+1}; } while(gameLoop(0));
+ }
+
+ // Particles
+ function createParticles(x,y){
+  for(let i=0;i<5;i++){
+    let angle=Math.random()*2*Math.PI;
+    let speed=2+Math.random()*3;
+    particles.push({x:x-10, y:y-10, vx:Math.cos(angle)*speed, vy:Math.sin(angle)*speed, life:5});
+  }
+ }
+
+ // Shake
+ function shake(){
+   canvas.style.transform='translate(0.15px,0.15px)';
+   setTimeout(()=>{canvas.style.transform='';},300);
+ }
+
+ // Audio context
+ let ctxResumeCalls=0;
+ function initAudio(){ if(!audioCtx) audioCtx=new (window.AudioContext||window.webkitAudioContext); }
+ function playTone(freq, dur){
+   try{
+     const o=audioCtx.createOscillator();
+     const g=audioCtx.createGain();
+     o.connect(g); g.connect(audioCtx.destination);
+     o.frequency(freq); g.setTargetAttenuation(0.1);
+     o.start(); o.stop(dur);
+   }catch(e){}
+ }
+ function resumeAudio(){
+  if(!ctxResumeCalls){
+    ctxResumeCalls++;
+    setTimeout(()=>{audioCtx.resume();},50);
+  }
+ }
+
+ // Start loop
+ requestAnimationFrame(gameLoop);
+
+})();
+</script>
+</body>
+</html>
+

@@ -203,6 +203,14 @@ def main() -> int:
         signal.signal(signal.SIGINT, prev_sigint)
         server.shutdown()
         server.server_close()
+        try:
+            lib_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")
+            if lib_dir not in sys.path:
+                sys.path.insert(0, lib_dir)
+            from savings_tracker import sync_all_sessions
+            sync_all_sessions(quiet=True)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

@@ -253,6 +253,15 @@ def record_savings(prompt_tokens: int, completion_tokens: int, query_type: str =
     if prompt_tokens <= 0 and completion_tokens <= 0:
         return
     try:
+        lib_dir = str(PROJECT_ROOT / "lib")
+        if lib_dir not in sys.path:
+            sys.path.insert(0, lib_dir)
+        from savings_tracker import record_usage
+        record_usage(prompt_tokens, completion_tokens, query_type=query_type)
+        return
+    except Exception:
+        pass
+    try:
         # Precios Claude Fable 5: $10/1M input ($0.0000100), $50/1M output ($0.0000500)
         input_cost = prompt_tokens * 0.0000100
         output_cost = completion_tokens * 0.0000500
@@ -262,13 +271,21 @@ def record_savings(prompt_tokens: int, completion_tokens: int, query_type: str =
         current_savings = 0.0
         if savings_file.exists():
             try:
-                current_savings = float(savings_file.read_text().strip())
+                current_savings = float(savings_file.read_text().strip().replace("\r", ""))
             except Exception:
                 current_savings = 0.0
-        new_savings = round(current_savings + total_saving, 2)
+        db_file = Path.home() / ".ai_cli_db.db"
+        if db_file.exists():
+            try:
+                with sqlite3.connect(str(db_file)) as conn:
+                    res = conn.execute("SELECT COALESCE(MAX(total_savings), 0.0) FROM usage_logs").fetchone()
+                    if res and res[0]:
+                        current_savings = max(current_savings, float(res[0]))
+            except Exception:
+                pass
+        new_savings = round(current_savings + total_saving, 4)
         savings_file.write_text(f"{new_savings:.2f}\n")
 
-        db_file = Path.home() / ".ai_cli_db.db"
         if db_file.exists():
             with sqlite3.connect(str(db_file)) as conn:
                 conn.execute(
@@ -285,7 +302,7 @@ def record_savings(prompt_tokens: int, completion_tokens: int, query_type: str =
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "savings": total_saving,
-            "total_savings": new_savings
+            "total_savings": round(new_savings, 2)
         }
         with open(history_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
@@ -1935,21 +1952,22 @@ async def get_arena_benchmarks(
     sort_by: str = "score",
     order: str = "desc",
     query: str = "",
-    status: str = "all"
+    status: str = "all",
+    track: str = "v2"
 ):
     """
-    Retorna los resultados y métricas del torneo Arena de Modelos Locales,
+    Retorna los resultados y métricas del torneo Arena de Modelos Locales (v2 o v1 legacy),
     permitiendo filtrar y ordenar modelos evaluados y pendientes.
     """
-    return benchmarks_service.get_all_benchmarks(sort_by=sort_by, order=order, query=query, status=status)
+    return benchmarks_service.get_all_benchmarks(sort_by=sort_by, order=order, query=query, status=status, track=track)
 
 
 @app.api_route("/api/benchmarks/{model_name}/preview", methods=["GET", "HEAD"], tags=["Benchmarks"])
-async def get_arena_benchmark_preview(model_name: str):
+async def get_arena_benchmark_preview(model_name: str, track: str = "v2"):
     """
     Sirve el archivo snake.html generado por el modelo para jugarlo en vivo en el navegador.
     """
-    html_content = benchmarks_service.get_model_preview_html(model_name)
+    html_content = benchmarks_service.get_model_preview_html(model_name, track=track)
     if not html_content:
         raise HTTPException(status_code=404, detail=f"No se encontró vista previa de snake.html para {model_name}")
     return HTMLResponse(content=html_content, status_code=200)
@@ -1962,7 +1980,7 @@ class BenchmarkRatingPayload(BaseModel):
     user_rank: Optional[str] = None
 
 @app.post("/api/benchmarks/{model_name}/rating", tags=["Benchmarks"])
-async def rate_arena_model(model_name: str, payload: BenchmarkRatingPayload):
+async def rate_arena_model(model_name: str, payload: BenchmarkRatingPayload, track: str = "v2"):
     """
     Permite al usuario calificar interactivamente un modelo con estrellitas (1 a 5),
     marcar si realmente es jugable (evitando falsos 100/100) y escribir una reseña.
@@ -1972,9 +1990,10 @@ async def rate_arena_model(model_name: str, payload: BenchmarkRatingPayload):
         stars=payload.stars,
         playable=payload.playable,
         review=payload.review,
-        user_rank=payload.user_rank
+        user_rank=payload.user_rank,
+        track=track
     )
-    return {"success": True, "model": model_name, "rating": updated}
+    return {"success": True, "model": model_name, "track": track, "rating": updated}
 
 
 @app.api_route("/benchmarks", methods=["GET", "HEAD"], response_class=HTMLResponse, tags=["Benchmarks"])
