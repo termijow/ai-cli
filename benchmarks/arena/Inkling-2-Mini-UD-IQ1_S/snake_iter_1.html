@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>SNAKE // NEON ARCADE</title>
+<style>
+...
+</style>
+</head>
+<body>
+<div id="app">
+  <header id="hud">
+    <div class="hud-item"><span class="label">SCORE</span><span id="score">0</span></div>
+    <div class="hud-item"><span class="label">HI-SCORE</span><span id="highScore">0</span></div>
+    <button id="pauseBtn" aria-label="Pausar">⏸</button>
+  </header>
+  <div id="boardWrap">
+    <canvas id="game" width="400" height="400"></canvas>
+    <div id="overlay" class="overlay">
+      <div class="panel">
+        <h1 id="overlayTitle">SNAKE</h1>
+        <p id="overlaySub">NEON ARCADE</p>
+        <button id="startBtn">▶ INICIAR</button>
+      </div>
+    </div>
+  </div>
+  <div id="dpad">
+    <button class="dpad-btn up" data-dir="up">▲</button>
+    <button class="dpad-btn left" data-dir="left">◀</button>
+    <button class="dpad-btn right" data-dir="right">▶</button>
+    <button class="dpad-btn down" data-dir="down">▼</button>
+  </div>
+</div>
+<script>
+...
+</script>
+</body>
+</html>

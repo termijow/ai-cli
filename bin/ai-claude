@@ -3,14 +3,22 @@
 # AI-CLAUDE: Lanza Claude Code apuntando al servidor local (ai-serve)
 # ==============================================================================
 
+# Detectar ubicación del script de forma portable (resolviendo symlinks y rutas Windows/POSIX)
 _SOURCE="${BASH_SOURCE[0]:-$0}"
+_SOURCE="${_SOURCE//\\//}"
 while [[ -L "$_SOURCE" ]]; do
     _DIR="$(cd -P "$(dirname "$_SOURCE")" >/dev/null 2>&1 && pwd -P)"
     _SOURCE="$(readlink "$_SOURCE")"
     [[ "$_SOURCE" != /* ]] && _SOURCE="$_DIR/$_SOURCE"
+    _SOURCE="${_SOURCE//\\//}"
 done
-SCRIPT_DIR="$(cd -P "$(dirname "$_SOURCE")" >/dev/null 2>&1 && pwd -P)"
+_DIR="${_SOURCE%/*}"
+[[ "$_DIR" == "$_SOURCE" ]] && _DIR="."
+SCRIPT_DIR="$(cd -P "$_DIR" >/dev/null 2>&1 && pwd -P)"
 PROJECT_ROOT="$(cd -P "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd -P)"
+if [[ -z "$PROJECT_ROOT" || "$PROJECT_ROOT" == "//" || "$PROJECT_ROOT" == "/" ]] && [[ -n "$AI_CLI_ROOT" ]]; then
+    PROJECT_ROOT="$AI_CLI_ROOT"
+fi
 
 # Cargar .env del proyecto
 if [[ -f "$PROJECT_ROOT/.env" ]]; then
@@ -18,6 +26,7 @@ if [[ -f "$PROJECT_ROOT/.env" ]]; then
 fi
 
 PORT=${PORT:-1234}
+ACTIVE_MODEL="${MODEL_FILE:-local-model}"
 
 # Asegurar que ~/.local/bin esté en el PATH
 if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
@@ -35,20 +44,74 @@ esac
 
 export ANTHROPIC_BASE_URL="http://127.0.0.1:${PORT}"
 export ANTHROPIC_AUTH_TOKEN="local"
-export ANTHROPIC_API_KEY=""
+unset ANTHROPIC_API_KEY
+export ANTHROPIC_MODEL="$ACTIVE_MODEL"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="$ACTIVE_MODEL"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="$ACTIVE_MODEL"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="$ACTIVE_MODEL"
 
-# 82,000 tokens menos el buffer interno de 33,000 = dispara auto-compact exactamente a los 49,000 tokens
-export CLAUDE_CODE_MAX_CONTEXT_TOKENS="82000"
+# Desactivar tracking attribution header para preservar el KV Cache en local
+export CLAUDE_CODE_ATTRIBUTION_HEADER="0"
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"
+
+# Ajuste dinamico al contexto de ai-serve
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS="${AI_CTX_SIZE:-65536}"
+_ctx_val="${AI_CTX_SIZE:-65536}"
+_compact_val=$(( _ctx_val * 82 / 100 ))
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$_compact_val"
 unset DISABLE_AUTO_COMPACT
-unset CLAUDE_CODE_AUTO_COMPACT_WINDOW
 
-# Verificar que el servidor esté corriendo
+# Sin límites cortos de espera para modelos locales (evita falsos reintentos durante prefill/thinking largos; 2147483647ms ≈ 24.8 días, tope 32-bit Node)
+export API_TIMEOUT_MS="2147483647"
+export CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS="1800000"
+export CLAUDE_STREAM_IDLE_TIMEOUT_MS="1800000"
+export CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS="1800000"
+export CLAUDE_SLOW_FIRST_BYTE_MS="1800000"
+export CLAUDE_CODE_CONNECT_TIMEOUT_MS="600000"
+export CLAUDE_ENABLE_STREAM_WATCHDOG="0"
+export CLAUDE_ENABLE_BYTE_WATCHDOG="0"
+export CLAUDE_CODE_MAX_RETRIES="10"
+
+# Sincronizar presupuesto de razonamiento (thinking) de Claude Code con llama-server (tope moderado para no tardar 15m/turno)
+if [[ "${AI_REASONING,,}" == "off" || "${AI_THINKING_LEVEL,,}" == "off" ]]; then
+    export MAX_THINKING_TOKENS=0
+elif [[ "${AI_THINKING_LEVEL,,}" == "high" ]]; then
+    export MAX_THINKING_TOKENS="${AI_THINKING_BUDGET:-2048}"
+else
+    export MAX_THINKING_TOKENS="${AI_THINKING_BUDGET:-1024}"
+fi
+
+# Verificar si el servidor local está respondiendo
 if ! curl -sf "http://127.0.0.1:${PORT}/health" > /dev/null 2>&1; then
-    echo "⚠️  El servidor local no está corriendo en http://127.0.0.1:${PORT}"
+    echo "⚠️  El servidor local no parece estar corriendo en http://127.0.0.1:${PORT}"
     echo "   Tip: Ejecuta 'ai serve' o 'ai-serve' primero en otra terminal."
     echo ""
-    read -rp "¿Continuar de todas formas? (s/n): " ans
+    read -rp "¿Intentar conectar a Claude Code de todas formas? (s/n): " ans
     [[ "$ans" != "s" && "$ans" != "S" ]] && exit 1
+fi
+
+PY_BIN=""
+if [[ -x "$PROJECT_ROOT/venv/Scripts/python.exe" ]]; then
+    PY_BIN="$PROJECT_ROOT/venv/Scripts/python.exe"
+elif [[ -x "$PROJECT_ROOT/venv/bin/python" ]]; then
+    PY_BIN="$PROJECT_ROOT/venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+    PY_BIN="$(command -v python3)"
+elif command -v python >/dev/null 2>&1; then
+    PY_BIN="$(command -v python)"
+fi
+
+if [[ -n "$PY_BIN" && -f "$SCRIPT_DIR/ai-claude-proxy.py" ]]; then
+    PROXY_PY="$SCRIPT_DIR/ai-claude-proxy.py"
+    if [[ "$PY_BIN" == *.exe ]] && command -v cygpath >/dev/null 2>&1; then
+        PROXY_PY="$(cygpath -w "$PROXY_PY")"
+        if [[ -n "$CLAUDE_BIN" ]]; then
+            export AI_CLAUDE_BIN="$(cygpath -w "$CLAUDE_BIN")"
+        fi
+    else
+        export AI_CLAUDE_BIN="$CLAUDE_BIN"
+    fi
+    exec "$PY_BIN" "$PROXY_PY" "$@"
 fi
 
 exec "$CLAUDE_BIN" "$@"

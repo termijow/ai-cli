@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Snake Arcade Retro</title>
+<style>
+  body { margin:0; background:#000; overflow:hidden; font-family:Arial, sans-serif; }
+  canvas { display:block; background:#000; } /* or transparent */
+  #ui {
+    position:absolute; top:10px; left:50%; transform:translateX(-50%);
+    text-align:center;
+    color:#fff; font-size:24px;
+    pointer-events:none;
+  }
+  #score { display:block; margin-top:5px; }
+  #highScore { display:block; margin-top:5px; }
+</style>
+</head>
+<body>
+<canvas id="game" width="400" height="400"></canvas>
+<div id="ui">
+  <div id="score">Puntos: 0</div>
+  <div id="highScore">Récord: 0</div>
+</div>
+<script>
+// Game code here
+</script>
+</body>
+</html>

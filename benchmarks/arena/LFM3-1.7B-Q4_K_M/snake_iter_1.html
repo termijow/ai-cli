@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Snake Arcade Retro</title>
+    <style>
+        body { margin:0; background:#000; overflow:hidden; font-family:Arial, sans-serif; }
+        canvas { display:block; } 
+        #ui {
+            position:absolute;
+            top:10px;
+            left:50%;
+            transform:translateX(-50%);
+            color:#fff;
+            text-align:center;
+            pointer-events:none;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="game" width="800" height="600"></canvas>
+    <div id="ui">
+        <p>Score: <span id="score">0</span></p>
+        <p>High Score: <span id="highscore">0</span></p>
+    </div>
+    <!-- Game Over Overlay -->
+    <div id="gameover" class="hidden">
+        <div style="text-align:center; margin:20px;">
+            <h1 style="font-size:2em;">Game Over</h1>
+            <button onclick="restartGame()">Reiniciar</button>
+            <button onclick="pauseGame()">Pausar</button>
+        </div>
+    </div>
+    <script>
+        // game code
+    </script>
+</body>
+</html>

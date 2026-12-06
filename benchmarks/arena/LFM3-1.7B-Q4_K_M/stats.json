@@ -1,0 +1,11 @@
+{
+  "model": "LFM3-1.7B-Q4_K_M.gguf",
+  "size_gb": 1.02,
+  "tokens": 83876,
+  "time_s": 600.6,
+  "speed": 76.63,
+  "score": 80,
+  "iterations": 4,
+  "out_file": "C:\\Users\\USUARIO\\Documents\\ai-cli\\benchmarks\\arena\\LFM3-1.7B-Q4_K_M\\snake.html",
+  "timestamp": "2026-12-03 19:26:42"
+}
