@@ -63,6 +63,27 @@ RESULTS_DIR = PROJECT_ROOT / "benchmarks" / "arena_v2"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def load_dotenv_defaults(env_path: Path) -> None:
+    """Load key=value defaults from .env without overriding explicit environment variables."""
+    if not env_path.is_file():
+        return
+    try:
+        for raw in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                os.environ.setdefault(k, v)
+    except Exception:
+        pass
+
+
+load_dotenv_defaults(PROJECT_ROOT / ".env")
+
+
 def set_arena_track(track: str) -> None:
     global ARENA_TRACK, RESULTS_DIR, USER_RATINGS_FILE
     norm = "v1" if str(track).strip().lower() == "v1" else "v2"
@@ -394,18 +415,31 @@ def start_server_for_model(model_path):
     exe = resolve_llama_bin(is_prism=is_prism)
 
     device_arg = []
+    devices_out = ""
     try:
         dev_res = subprocess.run([str(exe), "--list-devices"], capture_output=True, text=True, timeout=5)
-        out = (dev_res.stdout or "") + (dev_res.stderr or "")
-        if "Vulkan0" in out:
+        devices_out = (dev_res.stdout or "") + (dev_res.stderr or "")
+        if "Vulkan0" in devices_out:
             device_arg = ["--device", "Vulkan0"]
-        elif "CUDA0" in out:
+        elif "CUDA0" in devices_out:
             device_arg = ["--device", "CUDA0"]
     except Exception:
         pass
     if not device_arg and sys.platform == "win32":
         device_arg = ["--device", "Vulkan0"]
 
+    help_out = ""
+    try:
+        help_res = subprocess.run([str(exe), "--help"], capture_output=True, text=True, timeout=5)
+        help_out = (help_res.stdout or "") + (help_res.stderr or "")
+    except Exception:
+        pass
+
+    hw_mode = os.environ.get("AI_HARDWARE_MODE", "").strip().upper()
+    has_discrete_gpu = any(tag in devices_out for tag in ("CUDA0", "ROCm", "HIP", "Radeon", "GeForce", "RTX"))
+    is_intel_igpu = (hw_mode == "INTEL") or (
+        sys.platform != "win32" and "Intel(R) Graphics" in devices_out and not has_discrete_gpu
+    )
 
     gpu_layers = preset.get("AI_GPU_LAYERS", "auto")
     raw_ctx = int(preset.get("AI_CTX_SIZE", str(MIN_ARENA_CTX_SIZE)))
@@ -414,8 +448,30 @@ def start_server_for_model(model_path):
     cache_k = preset.get("AI_CACHE_TYPE_K", "q4_0")
     cache_v = preset.get("AI_CACHE_TYPE_V", "q4_0")
     fit_val = preset.get("AI_FIT", "on" if str(gpu_layers).lower() == "auto" else "")
+    cache_ram = os.environ.get("AI_CACHE_RAM", "512" if is_intel_igpu else "4096")
+    load_mode_val = preset.get("AI_LOAD_MODE", "")
+    lazy_mode_val = preset.get("AI_LAZY_MODE", "")
     mtp = preset.get("AI_MTP", "off")
     mtp_draft = preset.get("AI_MTP_DRAFT_MAX", "2")
+
+    if is_intel_igpu:
+        # On Intel integrated GPUs, llama.cpp >= 1.1.1-dev reports mmap_support=false and
+        # disables mmap/lazy-mode under load_mode=auto; forcing mmap+lazy prevents OOMs.
+        if not load_mode_val and "--load-mode" in help_out:
+            load_mode_val = "mmap"
+        if not lazy_mode_val and "--lazy-mode" in help_out:
+            lazy_mode_val = "on"
+        # For large models (>6 GiB) on shared-RAM iGPUs, keep layers on CPU+mmap so Vulkan
+        # allocations do not exhaust system RAM or throttle token generation.
+        model_bytes = get_split_group_size_bytes(model_path)
+        if model_bytes > 6 * 1024 ** 3 and not os.environ.get("AI_ARENA_FORCE_GPU_LAYERS"):
+            gpu_layers = "0"
+            fit_val = ""
+            device_arg = []
+        elif str(gpu_layers) == "0":
+            device_arg = []
+    elif str(gpu_layers) == "0":
+        device_arg = []
 
 
     cmd = [
@@ -433,7 +489,7 @@ def start_server_for_model(model_path):
         "--jinja",
         "--flash-attn", "auto",
         "--parallel", "1",
-        "--cache-ram", "4096",
+        "--cache-ram", str(cache_ram),
         "--context-shift",
         "--cache-type-k", cache_k,
         "--cache-type-v", cache_v,
@@ -449,10 +505,10 @@ def start_server_for_model(model_path):
         if fit_val.lower() == "on":
             cmd.extend(["--fit-ctx", str(ctx_size)])
 
-    if preset.get("AI_LOAD_MODE"):
-        cmd.extend(["--load-mode", preset["AI_LOAD_MODE"]])
-    if preset.get("AI_LAZY_MODE"):
-        cmd.extend(["--lazy-mode", preset["AI_LAZY_MODE"]])
+    if load_mode_val:
+        cmd.extend(["--load-mode", load_mode_val])
+    if lazy_mode_val:
+        cmd.extend(["--lazy-mode", lazy_mode_val])
     if preset.get("AI_OVERRIDE_TENSOR"):
         cmd.extend(["-ot", preset["AI_OVERRIDE_TENSOR"]])
     if preset.get("AI_MOE_CACHE_MIB"):
@@ -1499,9 +1555,25 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
         pi_base_cmd = [pi_bin]
         use_shell = (sys.platform == "win32")
 
+    pi_model_id = "localmodel"
+    pi_models_cfg = Path.home() / ".pi" / "agent" / "models.json"
+    if pi_models_cfg.is_file():
+        try:
+            cfg = json.loads(pi_models_cfg.read_text(encoding="utf-8", errors="ignore"))
+            local_models = cfg.get("providers", {}).get("local", {}).get("models", [])
+            ids = [m.get("id") for m in local_models if isinstance(m, dict) and m.get("id")]
+            if "localmodel" in ids:
+                pi_model_id = "localmodel"
+            elif "local" in ids:
+                pi_model_id = "local"
+            elif ids:
+                pi_model_id = ids[0]
+        except Exception:
+            pass
+
     pi_common_args = [
         "--provider", "local",
-        "--model", "localmodel",
+        "--model", pi_model_id,
         "--mode", "json",
         "--thinking", "high",
         "--tools", "read,write,edit,bash,powershell,grep,ls",

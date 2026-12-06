@@ -4,8 +4,15 @@
 # AI-CLI MODEL SELECTOR & UI MANAGER
 # ==============================================================================
 
+# Detectar ubicación resolviendo symlinks y rutas Windows/POSIX
 _RAW_SRC="${BASH_SOURCE[0]:-$0}"
 _CLEAN_SRC="${_RAW_SRC//\\//}"
+while [[ -L "$_CLEAN_SRC" ]]; do
+    _DIR="$(cd -P "$(dirname "$_CLEAN_SRC")" >/dev/null 2>&1 && pwd -P)"
+    _CLEAN_SRC="$(readlink "$_CLEAN_SRC")"
+    [[ "$_CLEAN_SRC" != /* ]] && _CLEAN_SRC="$_DIR/$_CLEAN_SRC"
+    _CLEAN_SRC="${_CLEAN_SRC//\\//}"
+done
 _DIR="${_CLEAN_SRC%/*}"
 [[ "$_DIR" == "$_CLEAN_SRC" ]] && _DIR="."
 SCRIPT_DIR="$(cd -P "$_DIR" >/dev/null 2>&1 && pwd -P)"

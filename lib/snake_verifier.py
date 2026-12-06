@@ -107,7 +107,7 @@ def find_headless_browser() -> Path | None:
         if candidate.is_file():
             return candidate
     import shutil
-    for exe in ("chrome", "msedge", "chromium", "google-chrome"):
+    for exe in ("chrome", "msedge", "chromium", "google-chrome", "brave", "brave-browser"):
         found = shutil.which(exe)
         if found:
             return Path(found)

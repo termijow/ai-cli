@@ -2,7 +2,17 @@
 # ==============================================================================
 # AI-CLI ARENA WRAPPER
 # ==============================================================================
-_ARENA_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]:-$0}")" >/dev/null 2>&1 && pwd -P)"
+_SOURCE="${BASH_SOURCE[0]:-$0}"
+_SOURCE="${_SOURCE//\\//}"
+while [[ -L "$_SOURCE" ]]; do
+    _DIR="$(cd -P "$(dirname "$_SOURCE")" >/dev/null 2>&1 && pwd -P)"
+    _SOURCE="$(readlink "$_SOURCE")"
+    [[ "$_SOURCE" != /* ]] && _SOURCE="$_DIR/$_SOURCE"
+    _SOURCE="${_SOURCE//\\//}"
+done
+_DIR="${_SOURCE%/*}"
+[[ "$_DIR" == "$_SOURCE" ]] && _DIR="."
+_ARENA_DIR="$(cd -P "$_DIR" >/dev/null 2>&1 && pwd -P)"
 PROJECT_ROOT="$(cd -P "$_ARENA_DIR/.." >/dev/null 2>&1 && pwd -P)"
 
 if [[ -f "$PROJECT_ROOT/lib/core.sh" ]]; then
