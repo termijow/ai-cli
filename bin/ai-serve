@@ -4,8 +4,14 @@
 # AI-CLI SERVER MANAGER (llama.cpp ROCm/Vulkan/CPU Runner)
 # ==============================================================================
 
-# 1. Detectar ubicación y cargar configuración del .env de forma portable
-SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]:-$0}")" >/dev/null 2>&1 && pwd -P)"
+# 1. Detectar ubicación y cargar configuración del .env de forma portable (resolviendo symlinks)
+_SOURCE="${BASH_SOURCE[0]:-$0}"
+while [[ -L "$_SOURCE" ]]; do
+    _DIR="$(cd -P "$(dirname "$_SOURCE")" >/dev/null 2>&1 && pwd -P)"
+    _SOURCE="$(readlink "$_SOURCE")"
+    [[ "$_SOURCE" != /* ]] && _SOURCE="$_DIR/$_SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$_SOURCE")" >/dev/null 2>&1 && pwd -P)"
 PROJECT_ROOT="$(cd -P "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd -P)"
 
 if [[ -f "$PROJECT_ROOT/.env" ]]; then
@@ -173,6 +179,7 @@ case "$AI_HARDWARE_MODE" in
         UBATCH_SIZE=${AI_UBATCH_SIZE:-${PRESET_UBATCH_SIZE:-512}}
         CACHE_TYPE_K=${AI_CACHE_TYPE_K:-${PRESET_CACHE_TYPE_K:-q4_0}}
         CACHE_TYPE_V=${AI_CACHE_TYPE_V:-${PRESET_CACHE_TYPE_V:-q4_0}}
+        CACHE_RAM=${AI_CACHE_RAM:-512}
         ;;
     *)
         GPU_LAYERS=0
@@ -271,19 +278,21 @@ echo -e "\033[0;36m│\033[0m 📤 \033[1mMax Tokens:\033[0m \033[0;32m$MAX_TOKE
 echo -e "\033[0;36m│\033[0m 🌐 \033[1mEndpoint:\033[0m   \033[0;32mhttp://localhost:$PORT\033[0m"
 echo -e "\033[0;34m╰──────────────────────────────────────────────────────────╯\033[0m"
 
+CACHE_RAM=${CACHE_RAM:-${AI_CACHE_RAM:-4096}}
+
 EXTRA_FLAGS=(
     --jinja
     --flash-attn auto
     --parallel 1
-    --cache-ram 4096
+    --cache-ram "$CACHE_RAM"
     --cache-type-k "$CACHE_TYPE_K"
     --cache-type-v "$CACHE_TYPE_V"
     --context-shift
     --alias localmodel
-    --reasoning "$REASONING_FLAG" \
-    --reasoning-budget "$REASONING_BUDGET" \
-    --reasoning-format none \
-    --predict "$MAX_TOKENS" \
+    --reasoning "$REASONING_FLAG"
+    --reasoning-budget "$REASONING_BUDGET"
+    --reasoning-format none
+    --predict "$MAX_TOKENS"
 )
 
 if [[ "$MTP_FLAG" == "on" || "$MODEL_FILE" =~ MTP|mtp ]]; then
@@ -316,6 +325,17 @@ if [[ "$IS_PRISM_MODEL" == "true" && "$REAL_LLAMA_PATH" != *llama-prism* ]]; the
     echo -e "   Para correr este modelo necesitas el binario en \033[1mllama-prism/\033[0m con Smart App Control desactivado."
     echo -e "   Elige otro modelo compatible con: \033[1mai models\033[0m\n"
     exit 1
+fi
+
+# En iGPUs Intel, llama.cpp >= 1.1.1-dev desactiva mmap/lazy-mode bajo load_mode=auto;
+# forzar mmap + lazy-mode on evita OOM al cargar modelos con tablas PLE/n-gram grandes.
+if [[ "$AI_HARDWARE_MODE" == "INTEL" ]]; then
+    if echo "$_test_run" | grep -q -- "--load-mode"; then
+        EXTRA_FLAGS+=(--load-mode "${AI_LOAD_MODE:-mmap}")
+    fi
+    if echo "$_test_run" | grep -q -- "--lazy-mode"; then
+        EXTRA_FLAGS+=(--lazy-mode "${AI_LAZY_MODE:-on}")
+    fi
 fi
 
 # 9. Ejecución directa de llama-server
