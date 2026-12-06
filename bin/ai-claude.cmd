@@ -19,7 +19,7 @@ if not defined MODEL_FILE set "MODEL_FILE=local-model"
 
 set "ANTHROPIC_BASE_URL=http://127.0.0.1:%PORT%"
 set "ANTHROPIC_AUTH_TOKEN=local"
-set "ANTHROPIC_API_KEY=sk-ant-local-no-key-required"
+set "ANTHROPIC_API_KEY="
 set "ANTHROPIC_MODEL=%MODEL_FILE%"
 set "ANTHROPIC_DEFAULT_SONNET_MODEL=%MODEL_FILE%"
 set "ANTHROPIC_DEFAULT_HAIKU_MODEL=%MODEL_FILE%"
@@ -36,18 +36,23 @@ rem Auto-compact al 82% del contexto para evitar llegar al limite abruptamente
 set /a "COMPACT_WIN=%AI_CTX_SIZE% * 82 / 100"
 set "CLAUDE_CODE_AUTO_COMPACT_WINDOW=%COMPACT_WIN%"
 
-rem Timeouts generosos para modelos locales (evita falsas desconexiones durante prefill largo)
-set "API_TIMEOUT_MS=600000"
-set "CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS=600000"
-set "CLAUDE_STREAM_IDLE_TIMEOUT_MS=300000"
-set "CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS=300000"
-set "CLAUDE_CODE_CONNECT_TIMEOUT_MS=60000"
+rem Sin limites cortos de espera para modelos locales (evita falsos reintentos durante prefill/thinking largos; 2147483647ms = max 32-bit)
+set "API_TIMEOUT_MS=2147483647"
+set "CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS=1800000"
+set "CLAUDE_STREAM_IDLE_TIMEOUT_MS=1800000"
+set "CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS=1800000"
+set "CLAUDE_SLOW_FIRST_BYTE_MS=1800000"
+set "CLAUDE_CODE_CONNECT_TIMEOUT_MS=600000"
+set "CLAUDE_ENABLE_STREAM_WATCHDOG=0"
+set "CLAUDE_ENABLE_BYTE_WATCHDOG=0"
+set "CLAUDE_CODE_MAX_RETRIES=10"
 
-rem Sincronizar presupuesto de razonamiento (thinking) con llama-server (0 para respuestas inmediatas)
+rem Sincronizar presupuesto de razonamiento (thinking) con llama-server (2048 max en high para evitar 15m/turno)
 set "MAX_THINKING_TOKENS=0"
 if /i "%AI_REASONING%"=="on" (
-    if /i "%AI_THINKING_LEVEL%"=="low" set "MAX_THINKING_TOKENS=1024"
-    if /i "%AI_THINKING_LEVEL%"=="high" set "MAX_THINKING_TOKENS=8192"
+    set "MAX_THINKING_TOKENS=1024"
+    if /i "%AI_THINKING_LEVEL%"=="high" set "MAX_THINKING_TOKENS=2048"
+    if defined AI_THINKING_BUDGET set "MAX_THINKING_TOKENS=%AI_THINKING_BUDGET%"
 )
 
 echo [AI-CLAUDE] Conectando Claude Code al servidor local (http://127.0.0.1:%PORT%)...

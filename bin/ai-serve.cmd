@@ -87,7 +87,7 @@ if /i "%AI_THINKING_LEVEL%"=="off" (
 if /i "%AI_REASONING%"=="off" set "REASONING_BUDGET=0"
 
 rem Extra flags
-set "EXTRA_FLAGS=--jinja --flash-attn auto --parallel 1 --cache-ram 4096 --context-shift --alias localmodel --predict !AI_MAX_TOKENS! --reasoning !AI_REASONING! --reasoning-budget !REASONING_BUDGET! --reasoning-format !AI_REASONING_FORMAT!"
+set "EXTRA_FLAGS=--jinja --flash-attn auto --parallel 1 --cache-ram 4096 --context-shift --alias localmodel --predict !AI_MAX_TOKENS! --reasoning !AI_REASONING! --reasoning-budget !REASONING_BUDGET! --reasoning-format !AI_REASONING_FORMAT! --timeout 86400"
 
 rem Fit Memory Management
 if defined AI_FIT (

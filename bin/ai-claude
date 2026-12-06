@@ -44,7 +44,7 @@ esac
 
 export ANTHROPIC_BASE_URL="http://127.0.0.1:${PORT}"
 export ANTHROPIC_AUTH_TOKEN="local"
-export ANTHROPIC_API_KEY="sk-ant-local-no-key-required"
+unset ANTHROPIC_API_KEY
 export ANTHROPIC_MODEL="$ACTIVE_MODEL"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="$ACTIVE_MODEL"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="$ACTIVE_MODEL"
@@ -61,16 +61,22 @@ _compact_val=$(( _ctx_val * 82 / 100 ))
 export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$_compact_val"
 unset DISABLE_AUTO_COMPACT
 
-# Timeouts generosos para modelos locales (evita falsas desconexiones durante prompt evaluation de 30k+ tokens)
-export API_TIMEOUT_MS="600000"
-export CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS="600000"
-export CLAUDE_STREAM_IDLE_TIMEOUT_MS="300000"
-export CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS="300000"
-export CLAUDE_CODE_CONNECT_TIMEOUT_MS="60000"
+# Sin límites cortos de espera para modelos locales (evita falsos reintentos durante prefill/thinking largos; 2147483647ms ≈ 24.8 días, tope 32-bit Node)
+export API_TIMEOUT_MS="2147483647"
+export CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS="1800000"
+export CLAUDE_STREAM_IDLE_TIMEOUT_MS="1800000"
+export CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS="1800000"
+export CLAUDE_SLOW_FIRST_BYTE_MS="1800000"
+export CLAUDE_CODE_CONNECT_TIMEOUT_MS="600000"
+export CLAUDE_ENABLE_STREAM_WATCHDOG="0"
+export CLAUDE_ENABLE_BYTE_WATCHDOG="0"
+export CLAUDE_CODE_MAX_RETRIES="10"
 
-# Sincronizar presupuesto de razonamiento (thinking) de Claude Code con llama-server (0 = respuesta rapida)
+# Sincronizar presupuesto de razonamiento (thinking) de Claude Code con llama-server (tope moderado para no tardar 15m/turno)
 if [[ "${AI_REASONING,,}" == "off" || "${AI_THINKING_LEVEL,,}" == "off" ]]; then
     export MAX_THINKING_TOKENS=0
+elif [[ "${AI_THINKING_LEVEL,,}" == "high" ]]; then
+    export MAX_THINKING_TOKENS="${AI_THINKING_BUDGET:-2048}"
 else
     export MAX_THINKING_TOKENS="${AI_THINKING_BUDGET:-1024}"
 fi

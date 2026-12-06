@@ -349,6 +349,7 @@ EXTRA_FLAGS=(
     --reasoning-budget "$REASONING_BUDGET" \
     --reasoning-format "${AI_REASONING_FORMAT:-auto}" \
     --predict "$MAX_TOKENS" \
+    --timeout "${LLAMA_ARG_TIMEOUT:-86400}" \
 )
 
 if [[ "$SPEC_TYPE" != "none" ]]; then

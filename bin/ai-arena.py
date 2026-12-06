@@ -441,7 +441,8 @@ def start_server_for_model(model_path):
         "--reasoning", "on",
         "--reasoning-budget", str(STANDARD_THINKING_BUDGET),
         "--reasoning-format", "deepseek",
-        "--predict", str(STANDARD_MAX_TOKENS)
+        "--predict", str(STANDARD_MAX_TOKENS),
+        "--timeout", "86400",
     ]
     if fit_val:
         cmd.extend(["--fit", fit_val])
@@ -1447,7 +1448,7 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
     pi_prompt = (
         "Eres un ingeniero senior de videojuegos web y diseñador UI trabajando en el harness real ARENA V2.\n"
         "Ya estás ubicado dentro del directorio de trabajo actual (`./`). NO ejecutes `cd /C:/...`; usa directamente rutas relativas (`snake.html`).\n"
-        "REGLA CRÍTICA DE FORMATO: Mantén tu `<think>` breve (< 300 palabras), CIERRA siempre `</think>` antes de invocar herramientas y NUNCA escribas código completo ni etiquetas `<tool_call>` dentro de `<think>`.\n\n"
+        "REGLA CRÍTICA DE FORMATO: Mantén tu `<think>` breve (< 300 palabras), CIERRA siempre `</think>` antes de invocar herramientas y NUNCA escribas código completo ni etiquetas `<tool_call>` dentro de `<think>`. Antes de cada herramienta y tras cada edición/prueba, narra brevemente en español qué archivo vas a tocar, qué cambias y por qué.\n\n"
         "MISIÓN: Construir un juego arcade Snake retro cyberpunk visualmente pulido, jugable y completo en `./snake.html` (HTML + CSS + JS autocontenido, cero dependencias externas).\n\n"
         "REQUISITOS DE CALIDAD VISUAL Y JUGABILIDAD:\n"
         "- Estética cyberpunk/arcade neón limpia y centrada: canvas amplio (ej. 480x480 o responsivo bien proporcionado) con rejilla sutil, bordes luminosos, serpiente con gradiente/brillo y cabeza distinguible, comida animada con resplandor.\n"

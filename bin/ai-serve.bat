@@ -75,7 +75,7 @@ if not defined AI_MAX_TOKENS set "AI_MAX_TOKENS=8192"
 if not defined AI_REASONING set "AI_REASONING=off"
 
 rem Extra flags
-set "EXTRA_FLAGS=--jinja --flash-attn auto --parallel 1 --cache-ram 4096 --context-shift --alias localmodel --predict !AI_MAX_TOKENS! --reasoning !AI_REASONING!"
+set "EXTRA_FLAGS=--jinja --flash-attn auto --parallel 1 --cache-ram 4096 --context-shift --alias localmodel --predict !AI_MAX_TOKENS! --reasoning !AI_REASONING! --timeout 86400"
 
 rem Fit Memory Management
 if defined AI_FIT (
