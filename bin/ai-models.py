@@ -242,6 +242,7 @@ def build_env_updates(
         "AI_THINKING_LEVEL": thinking_level,
         "AI_MAX_TOKENS": max_tokens,
         "AI_SPEC_TYPE": spec_type,
+        "AI_MTP": "on" if spec_type == "draft-mtp" else "off",
         "AI_MODEL_DRAFT": model_draft,
         "AI_SPEC_DRAFT_N_MAX": draft_n_max,
         "AI_FIT": fit_mode,
@@ -307,6 +308,8 @@ def main():
         # Detectar auto-asociación MTP
         preset = find_preset(name)
         preset_draft = preset.get("AI_MODEL_DRAFT", "")
+        preset_spec = preset.get("AI_SPEC_TYPE", "").lower()
+        preset_mtp = preset.get("AI_MTP", "").lower()
         auto_spec, auto_draft, _ = resolve_auto_draft(name, all_drafts)
         draft_tag = ""
         effective_draft = preset_draft or auto_draft
@@ -321,6 +324,8 @@ def main():
                 draft_tag = f" {MAGENTA}⚡ [Draft Auto]{NC}"
         elif preset_draft:
             draft_tag = f" {YELLOW}[Sin draft local]{NC}"
+        elif preset_spec == "draft-mtp" or preset_mtp == "on":
+            draft_tag = f" {CYAN}⚡ [MTP Nativo]{NC}"
 
         name_display = name[:38]
         print(f"{BLUE}│{NC} {BOLD}{idx:2d}){NC} {name_display:<38} {size_gb_str:>5} GB{active_tag}{draft_tag}")
@@ -375,6 +380,8 @@ def main():
     suggested_reasoning = preset.get("AI_REASONING", "on")
     suggested_max = preset.get("AI_MAX_TOKENS", "16384")
     preset_spec_type = preset.get("AI_SPEC_TYPE")
+    if (not preset_spec_type or preset_spec_type == "none") and preset.get("AI_MTP", "").lower() == "on":
+        preset_spec_type = "draft-mtp"
     preset_model_draft = preset.get("AI_MODEL_DRAFT")
     preset_draft_n_max = preset.get("AI_SPEC_DRAFT_N_MAX", "3")
     preset_fit = preset.get("AI_FIT", "on")
@@ -535,10 +542,11 @@ def main():
     print(f"{BLUE}├──────────────────────────────────────────────────────────┤{NC}")
     print(f"{BLUE}│{NC}  {BOLD}0){NC} Desactivado (Estándar)")
     print(f"{BLUE}│{NC}  {BOLD}1){NC} N-Gram Simple (Aceleración sin modelo draft)")
-    print(f"{BLUE}│{NC}  {BOLD}2){NC} Draft MTP (Auto-asociado con {final_model_draft or 'MTP'})")
+    mtp_label = f"Auto-asociado con {final_model_draft}" if final_model_draft else "MTP Nativo integrado en GGUF"
+    print(f"{BLUE}│{NC}  {BOLD}2){NC} Draft MTP ({mtp_label})")
     print(f"{BLUE}│{NC}  {BOLD}3){NC} Draft Model (Modelo borrador auxiliar)")
     print(f"{BLUE}╰──────────────────────────────────────────────────────────╯{NC}")
-    spec_desc = f"{final_spec_type} -> {final_model_draft}" if final_model_draft else final_spec_type
+    spec_desc = f"{final_spec_type} -> {final_model_draft}" if final_model_draft else (f"{final_spec_type} (Nativo GGUF)" if final_spec_type == "draft-mtp" else final_spec_type)
     print(f"  Sugerido por Auto-Asociación: {CYAN}{spec_desc}{NC}\n")
 
     try:

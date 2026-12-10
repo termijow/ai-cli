@@ -14,6 +14,26 @@ if [[ -z "$PROJECT_ROOT" || "$PROJECT_ROOT" == "//" || "$PROJECT_ROOT" == "/" ]]
     PROJECT_ROOT="$AI_CLI_ROOT"
 fi
 
+# Delegar al selector Python (preserva presets completos, split GGUF y MTP nativo)
+if [[ -f "$SCRIPT_DIR/ai-models.py" ]]; then
+    _LOCAL_PY=""
+    [[ -n "${LOCALAPPDATA:-}" ]] && _LOCAL_PY="${LOCALAPPDATA//\\//}/Programs/Python/Python312/python.exe"
+    for _py in \
+        "$PROJECT_ROOT/venv/Scripts/python.exe" \
+        "$PROJECT_ROOT/venv/bin/python" \
+        "$_LOCAL_PY" \
+        "$(command -v python3 2>/dev/null)" \
+        "$(command -v python 2>/dev/null)"; do
+        if [[ -n "$_py" && -x "$_py" ]] && "$_py" -c "import sys" >/dev/null 2>&1; then
+            _PY_TARGET="$SCRIPT_DIR/ai-models.py"
+            if command -v cygpath &>/dev/null && [[ "$_py" == *.exe ]]; then
+                _PY_TARGET="$(cygpath -w "$_PY_TARGET")"
+            fi
+            exec "$_py" "$_PY_TARGET" "$@"
+        fi
+    done
+fi
+
 # 1. Localizar .env
 if [[ -f "$PROJECT_ROOT/.env" ]]; then
     ENV_FILE="$PROJECT_ROOT/.env"

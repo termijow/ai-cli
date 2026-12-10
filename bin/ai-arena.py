@@ -5,8 +5,11 @@
 import os
 import sys
 import json
+import queue
+import shutil
 import time
 import re
+import threading
 import urllib.request
 import urllib.error
 import subprocess
@@ -384,40 +387,70 @@ def find_draft_model_path(draft_name):
     return None
 
 
-def start_server_for_model(model_path):
-    kill_server()
-    name = model_path.name
-    preset = load_preset_for_model(name)
-
-
-    is_prism = any(x in name.lower() for x in ["ternary", "bonsai", "ptq1_0", "pq2_0"])
-    exe = resolve_llama_bin(is_prism=is_prism)
-
-    device_arg = []
+def _inspect_running_server(port: int = 1234) -> dict | None:
+    """Inspect active llama-server on localhost without terminating it."""
     try:
-        dev_res = subprocess.run([str(exe), "--list-devices"], capture_output=True, text=True, timeout=5)
-        out = (dev_res.stdout or "") + (dev_res.stderr or "")
-        if "Vulkan0" in out:
-            device_arg = ["--device", "Vulkan0"]
-        elif "CUDA0" in out:
-            device_arg = ["--device", "CUDA0"]
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/props", timeout=1.5) as resp:
+            props = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(props, dict):
+            return {
+                "port": port,
+                "model_path": str(props.get("model_path") or ""),
+                "model_alias": str(props.get("model_alias") or ""),
+                "n_ctx": int((props.get("default_generation_settings") or {}).get("n_ctx") or 0),
+            }
     except Exception:
         pass
-    if not device_arg and sys.platform == "win32":
-        device_arg = ["--device", "Vulkan0"]
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.0) as resp:
+            if resp.status == 200:
+                return {"port": port, "model_path": "", "model_alias": "", "n_ctx": 0}
+    except Exception:
+        pass
+    return None
 
 
-    gpu_layers = preset.get("AI_GPU_LAYERS", "auto")
-    raw_ctx = int(preset.get("AI_CTX_SIZE", str(MIN_ARENA_CTX_SIZE)))
-    ctx_size = str(max(MIN_ARENA_CTX_SIZE, raw_ctx))
-    preset["AI_CTX_SIZE"] = ctx_size
-    cache_k = preset.get("AI_CACHE_TYPE_K", "q4_0")
-    cache_v = preset.get("AI_CACHE_TYPE_V", "q4_0")
-    fit_val = preset.get("AI_FIT", "on" if str(gpu_layers).lower() == "auto" else "")
-    mtp = preset.get("AI_MTP", "off")
-    mtp_draft = preset.get("AI_MTP_DRAFT_MAX", "2")
+def _is_same_loaded_model(running_model_path: str, target_model_path: Path) -> bool:
+    """Return True if an already-running server's GGUF path matches target_model_path."""
+    if not running_model_path:
+        return False
+    norm_run = os.path.normcase(os.path.normpath(running_model_path.strip()))
+    norm_tgt = os.path.normcase(os.path.normpath(str(target_model_path)))
+    if norm_run == norm_tgt:
+        return True
+    try:
+        if Path(running_model_path).resolve() == target_model_path.resolve():
+            return True
+    except Exception:
+        pass
+    run_name = Path(running_model_path).name.lower()
+    tgt_name = target_model_path.name.lower()
+    if run_name and run_name == tgt_name:
+        return True
+    return bool(run_name and split_base_stem(run_name).lower() == split_base_stem(tgt_name).lower())
 
 
+def _finalize_server_for_run(preset_info) -> None:
+    """Stop Arena's llama-server unless it was reused from an already-running user session."""
+    if isinstance(preset_info, dict) and preset_info.get("_reused_existing_server"):
+        print(c_green("\n♻️ Manteniendo servidor llama-server activo en :1234 (no fue detenido por Arena)."))
+        return
+    kill_server()
+
+
+def _build_server_cmd(
+    exe: Path,
+    model_path: Path,
+    name: str,
+    preset: dict,
+    device_arg: list[str],
+    gpu_layers: str,
+    ctx_size: str,
+    cache_k: str,
+    cache_v: str,
+    fit_val: str,
+) -> list[str]:
+    """Assemble llama-server CLI command for a candidate offload/context profile."""
     cmd = [
         str(exe),
         "--model", str(model_path),
@@ -435,8 +468,8 @@ def start_server_for_model(model_path):
         "--parallel", "1",
         "--cache-ram", "4096",
         "--context-shift",
-        "--cache-type-k", cache_k,
-        "--cache-type-v", cache_v,
+        "--cache-type-k", str(cache_k),
+        "--cache-type-v", str(cache_v),
         "--alias", "localmodel",
         "--reasoning", "on",
         "--reasoning-budget", str(STANDARD_THINKING_BUDGET),
@@ -458,11 +491,11 @@ def start_server_for_model(model_path):
     if preset.get("AI_MOE_CACHE_MIB"):
         cmd.extend(["--moe-cache-mib", str(preset["AI_MOE_CACHE_MIB"])])
 
-
+    mtp = preset.get("AI_MTP", "off")
+    mtp_draft = preset.get("AI_MTP_DRAFT_MAX", "2")
     spec_type = preset.get("AI_SPEC_TYPE", "")
     model_draft = preset.get("AI_MODEL_DRAFT", "")
     spec_draft_n_max = preset.get("AI_SPEC_DRAFT_N_MAX", "3")
-
 
     if not model_draft:
         m_lower = name.lower()
@@ -475,7 +508,6 @@ def start_server_for_model(model_path):
         elif "gemma-4-e2b" in m_lower:
             spec_type = "draft-mtp"
             model_draft = "mtp-gemma-4-E2B-it-Q4_0.gguf"
-
 
     if spec_type and spec_type != "none":
         if model_draft:
@@ -492,26 +524,109 @@ def start_server_for_model(model_path):
             cmd.extend(["--spec-type", spec_type, "--spec-draft-n-max", str(spec_draft_n_max)])
     elif mtp.lower() == "on" and ("mtp" in name.lower() or "qwen3.6" in name.lower() or "qwen4" in name.lower()):
         cmd.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", str(mtp_draft)])
+    return cmd
 
+
+def start_server_for_model(model_path, replace_running: bool | None = None):
+    name = model_path.name
+    preset = load_preset_for_model(name)
+
+    # 1. Revisar primero si el servidor ya está corriendo para no tumbarlo
+    running = _inspect_running_server(port=1234)
+    if running is not None:
+        running_path = running.get("model_path", "")
+        running_ctx = int(running.get("n_ctx", 0) or 0)
+        running_label = Path(running_path).name if running_path else (running.get("model_alias") or "modelo activo")
+        if _is_same_loaded_model(running_path, model_path):
+            preset = dict(preset)
+            preset["_reused_existing_server"] = True
+            if running_ctx > 0:
+                preset["AI_CTX_SIZE"] = str(running_ctx)
+            ctx_disp = f"n_ctx={running_ctx:,}" if running_ctx > 0 else "activo"
+            print(c_green(f"♻️ Servidor llama-server ya activo en :1234 con '{running_label}' ({ctx_disp}) — reutilizando sin reiniciarlo."))
+            return True, preset
+
+        if replace_running is None:
+            replace_running = os.environ.get("AI_ARENA_REPLACE_SERVER", "").lower() in ("1", "true", "yes", "s", "si")
+        if not replace_running:
+            if sys.stdin and sys.stdin.isatty():
+                print(c_yellow(f"\n⚠️ Ya tienes corriendo '{running_label}' en http://127.0.0.1:1234."))
+                ans = input(f"¿Detenerlo para evaluar '{name}'? (s=detener y correr arena / n=conservar sin tirarlo) [n]: ").strip().lower()
+                if ans not in ("s", "si", "y", "yes"):
+                    print(c_green("✦ Servidor activo conservado sin cambios en :1234."))
+                    return False, "CANCELLED_KEEP_EXISTING"
+            else:
+                return False, f"Servidor activo en :1234 con otro modelo ({running_label}); no se detuvo automáticamente."
+
+    kill_server()
+
+    is_prism = any(x in name.lower() for x in ["ternary", "bonsai", "ptq1_0", "pq2_0"])
+    exe = resolve_llama_bin(is_prism=is_prism)
+
+    device_arg = []
+    try:
+        dev_res = subprocess.run([str(exe), "--list-devices"], capture_output=True, text=True, timeout=5)
+        out = (dev_res.stdout or "") + (dev_res.stderr or "")
+        if "Vulkan0" in out:
+            device_arg = ["--device", "Vulkan0"]
+        elif "CUDA0" in out:
+            device_arg = ["--device", "CUDA0"]
+    except Exception:
+        pass
+    if not device_arg and sys.platform == "win32":
+        device_arg = ["--device", "Vulkan0"]
+
+    size_gb = get_split_group_size_bytes(model_path) / (1024**3)
+    default_layers = "99" if size_gb <= 4.5 else "auto"
+    gpu_layers = str(preset.get("AI_GPU_LAYERS", default_layers))
+    raw_ctx = int(preset.get("AI_CTX_SIZE", str(MIN_ARENA_CTX_SIZE)))
+    ctx_size = str(max(MIN_ARENA_CTX_SIZE, raw_ctx))
+    cache_k = preset.get("AI_CACHE_TYPE_K", "q4_0")
+    cache_v = preset.get("AI_CACHE_TYPE_V", "q4_0")
+    default_fit = "off" if (gpu_layers.isdigit() and int(gpu_layers) >= 99) else ("on" if gpu_layers.lower() == "auto" else "")
+    fit_val = preset.get("AI_FIT", default_fit)
+
+    profiles: list[tuple[str, str, str, str, str, str]] = [
+        ("perfil principal", gpu_layers, ctx_size, cache_k, cache_v, fit_val),
+    ]
+    if (gpu_layers.lower(), cache_k.lower(), fit_val.lower()) != ("auto", "q4_0", "on"):
+        profiles.append(("fallback auto-fit + q4_0", "auto", ctx_size, "q4_0", "q4_0", "on"))
+    if int(ctx_size) > 24576:
+        profiles.append(("fallback seguro ctx=24576 + q4_0", "auto", "24576", "q4_0", "q4_0", "on"))
 
     global _ACTIVE_LOG_HANDLE
     log_file = PROJECT_ROOT / "llama-server.log"
-    _ACTIVE_LOG_HANDLE = open(log_file, "w", encoding="utf-8", errors="replace")
-
-
-    proc = subprocess.Popen(
-        cmd,
-        stdout=_ACTIVE_LOG_HANDLE,
-        stderr=subprocess.STDOUT,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    oom_markers = (
+        "failed to allocate",
+        "out of memory",
+        "failed to initialize the context",
+        "failed to create_context",
+        "failed to fit params",
     )
 
-
-    ok, msg = wait_for_server(proc=proc, port=1234, timeout=75)
-    if not ok:
+    last_msg = "El servidor falló al iniciar."
+    for idx, (label, p_layers, p_ctx, p_ck, p_cv, p_fit) in enumerate(profiles):
+        if idx > 0:
+            print(c_yellow(f"⚠️ Reintentando arranque con {label} (layers={p_layers}, ctx={p_ctx}, KV={p_ck}, fit={p_fit or 'default'})..."))
+        cmd = _build_server_cmd(exe, model_path, name, preset, device_arg, p_layers, p_ctx, p_ck, p_cv, p_fit)
+        _ACTIVE_LOG_HANDLE = open(log_file, "w", encoding="utf-8", errors="replace")
+        proc = subprocess.Popen(
+            cmd,
+            stdout=_ACTIVE_LOG_HANDLE,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        )
+        ok, msg = wait_for_server(proc=proc, port=1234, timeout=75)
+        if ok:
+            preset = dict(preset)
+            preset["AI_CTX_SIZE"] = p_ctx
+            return True, preset
+        last_msg = msg
         kill_server()
-        return False, msg
-    return True, preset
+        low_msg = str(msg).lower()
+        if not any(m in low_msg for m in oom_markers):
+            break
+    return False, last_msg
 
 
 class RepetitionGuard:
@@ -981,14 +1096,17 @@ def run_loop_engineering_benchmark(
     print(f"🔄 Máximo de Iteraciones TDD: {max_iterations}")
 
 
-    print(c_blue("\n✦ Levantando llama-server con aceleración Vulkan y preset calibrado..."))
+    print(c_blue("\n✦ Verificando servidor llama-server en :1234 / iniciando con preset calibrado..."))
     ok, preset_info = start_server_for_model(model_path)
     if not ok:
+        if preset_info == "CANCELLED_KEEP_EXISTING":
+            return {"interrupted": True, "kept_existing_server": True}
         print(c_red(f"❌ Error al iniciar servidor: {preset_info}"))
         return None
 
 
-    ctx_limit = max(MIN_ARENA_CTX_SIZE, int(preset_info.get("AI_CTX_SIZE", str(MIN_ARENA_CTX_SIZE)))) if isinstance(preset_info, dict) else MIN_ARENA_CTX_SIZE
+    raw_runtime_ctx = int(preset_info.get("AI_CTX_SIZE", str(MIN_ARENA_CTX_SIZE))) if isinstance(preset_info, dict) else MIN_ARENA_CTX_SIZE
+    ctx_limit = raw_runtime_ctx if (isinstance(preset_info, dict) and preset_info.get("_reused_existing_server")) else max(MIN_ARENA_CTX_SIZE, raw_runtime_ctx)
 
     model_safe_dir = RESULTS_DIR / split_base_stem(model_name)
     model_safe_dir.mkdir(parents=True, exist_ok=True)
@@ -1128,7 +1246,7 @@ def run_loop_engineering_benchmark(
             iteration += 1
 
     finally:
-        kill_server()
+        _finalize_server_for_run(preset_info)
 
     avg_speed = sum(speeds) / len(speeds) if speeds else 0.0
     final_out = model_safe_dir / "snake.html"
@@ -1169,24 +1287,150 @@ def run_loop_engineering_benchmark(
     return bench_res
 
 
+def _find_ripgrep_exe() -> Path | None:
+    """Locate ripgrep binary on PATH or inside VS Code / IDE bundles on Windows."""
+    found = shutil.which("rg") or shutil.which("rg.exe")
+    if found:
+        return Path(found)
+    if sys.platform == "win32":
+        local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+        roots = [
+            local_app / "Programs" / "Microsoft VS Code",
+            local_app / "Programs" / "Antigravity",
+            local_app / "Programs" / "cursor",
+        ]
+        for root in roots:
+            if not root.exists():
+                continue
+            for rg_cand in root.rglob("rg.exe"):
+                if rg_cand.is_file():
+                    return rg_cand
+    return None
+
+
 def _ensure_harness_python_shims() -> Path:
-    """Create cross-shell python/python3 shims so Pi bash/powershell never hits Store stubs."""
+    """Create cross-shell python/python3 and rg shims so Pi tools work cleanly."""
     shim_dir = PROJECT_ROOT / "benchmarks" / ".harness_bin"
     shim_dir.mkdir(parents=True, exist_ok=True)
     py_exe = str(Path(sys.executable).resolve())
     py_posix = py_exe.replace("\\", "/")
     if len(py_posix) >= 2 and py_posix[1] == ":":
         py_posix = "/" + py_posix[0].lower() + py_posix[2:]
-    for name in ("python", "python3"):
+    shims: list[tuple[str, str, str]] = [("python", py_exe, py_posix), ("python3", py_exe, py_posix)]
+    rg_exe = _find_ripgrep_exe()
+    if rg_exe and rg_exe.is_file():
+        rg_win = str(rg_exe.resolve())
+        rg_posix = rg_win.replace("\\", "/")
+        if len(rg_posix) >= 2 and rg_posix[1] == ":":
+            rg_posix = "/" + rg_posix[0].lower() + rg_posix[2:]
+        shims.append(("rg", rg_win, rg_posix))
+    for name, win_bin, posix_bin in shims:
         sh_path = shim_dir / name
-        sh_path.write_text(f'#!/bin/sh\nexec "{py_posix}" "$@"\n', encoding="utf-8", newline="\n")
+        sh_path.write_text(f'#!/bin/sh\nexec "{posix_bin}" "$@"\n', encoding="utf-8", newline="\n")
         cmd_path = shim_dir / f"{name}.cmd"
-        cmd_path.write_text(f'@echo off\r\n"{py_exe}" %*\r\n', encoding="utf-8", newline="")
+        cmd_path.write_text(f'@echo off\r\n"{win_bin}" %*\r\n', encoding="utf-8", newline="")
         try:
             os.chmod(sh_path, 0o755)
         except Exception:
             pass
     return shim_dir
+
+
+def _ensure_pi_arena_agent_dir(
+    ctx_size: int,
+    thinking_budget: int = STANDARD_THINKING_BUDGET,
+    max_tokens: int = STANDARD_MAX_TOKENS,
+) -> tuple[Path, dict]:
+    """Sync Pi's agent config (models.json & settings.json) to llama-server's real n_ctx."""
+    agent_dir = PROJECT_ROOT / "benchmarks" / ".harness_bin" / ".pi_agent"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_ctx = max(8192, int(ctx_size))
+    reserve_tokens = min(6144, max(4096, safe_ctx // 5))
+    keep_recent = min(4096, max(2048, safe_ctx // 8))
+    per_turn_max = min(int(max_tokens), max(4096, safe_ctx // 4))
+
+    models_cfg = {
+        "providers": {
+            "local": {
+                "baseUrl": "http://127.0.0.1:1234/v1",
+                "api": "openai-completions",
+                "apiKey": "local",
+                "models": [
+                    {
+                        "id": "localmodel",
+                        "name": "AI-CLI Local Engine",
+                        "contextWindow": safe_ctx,
+                        "maxTokens": per_turn_max,
+                        "reasoning": True,
+                    }
+                ],
+            }
+        }
+    }
+    settings_cfg = {
+        "defaultProvider": "local",
+        "defaultModel": "localmodel",
+        "defaultThinkingLevel": "high",
+        "defaultProjectTrust": "always",
+        "thinkingBudgets": {
+            "low": 1024,
+            "medium": 4096,
+            "high": int(thinking_budget),
+            "xhigh": 16384,
+        },
+        "compaction": {
+            "enabled": True,
+            "reserveTokens": reserve_tokens,
+            "keepRecentTokens": keep_recent,
+        },
+        "retry": {
+            "enabled": True,
+            "maxRetries": 2,
+        },
+    }
+    (agent_dir / "models.json").write_text(json.dumps(models_cfg, indent=2), encoding="utf-8")
+    (agent_dir / "settings.json").write_text(json.dumps(settings_cfg, indent=2), encoding="utf-8")
+    return agent_dir, {
+        "contextWindow": safe_ctx,
+        "reserveTokens": reserve_tokens,
+        "keepRecentTokens": keep_recent,
+        "maxTokens": per_turn_max,
+    }
+
+
+def _format_slot_progress(slot: dict) -> str:
+    """Format a llama-server /slots entry distinguishing prefill from token generation."""
+    if not isinstance(slot, dict) or not slot.get("is_processing"):
+        return "generando resumen en servidor"
+    next_raw = slot.get("next_token")
+    next_info = next_raw[0] if isinstance(next_raw, list) and next_raw else (next_raw if isinstance(next_raw, dict) else {})
+    n_dec = next_info.get("n_decoded")
+    n_rem = next_info.get("n_remain")
+    if n_dec is not None and int(n_dec) > 0:
+        dec_i = int(n_dec)
+        if n_rem is not None and int(n_rem) >= 0:
+            return f"generando resumen: {dec_i:,}/{dec_i + int(n_rem):,} tokens"
+        return f"generando resumen: {dec_i:,} tokens"
+    np_tot = int(slot.get("n_prompt_tokens", 0) or 0)
+    np_done = int(slot.get("n_prompt_tokens_processed", 0) or 0)
+    if np_tot > 0 and np_done < np_tot:
+        return f"prefill {np_done:,}/{np_tot:,} tokens"
+    if np_tot > 0:
+        return f"procesando prompt {np_tot:,} tokens"
+    return "generando resumen en servidor"
+
+
+def _query_slot_progress(port: int = 1234) -> str:
+    """Query llama-server /slots briefly to display compaction/prefill progress."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/slots", timeout=1.0) as resp:
+            slots = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(slots, list) and slots:
+            return _format_slot_progress(slots[0])
+    except Exception:
+        pass
+    return "generando resumen en servidor"
 
 
 def _decode_json_str_chunk(chunk: str, state: dict) -> str:
@@ -1319,11 +1563,23 @@ def render_pi_json_event(evt: dict, state: dict, out=None) -> None:
         return
 
     if etype == "compaction_start":
-        _w(f"\n\033[1;35m🥧 [Auto-Compaction iniciada: {evt.get('reason', 'threshold')}]\033[0m\n")
+        state["in_compaction"] = True
+        state["compaction_start_ts"] = time.time()
+        state["compaction_count"] = int(state.get("compaction_count", 0)) + 1
+        state["round_compactions"] = int(state.get("round_compactions", 0)) + 1
+        _w(f"\n\033[1;35m🥧 [Auto-Compaction #{state['compaction_count']} iniciada: {evt.get('reason', 'threshold')}]\033[0m\n")
         return
 
     if etype == "compaction_end":
-        _w("\033[1;32m✓ Contexto compactado cleanly\033[0m\n")
+        dt_comp = max(0.0, time.time() - float(state.get("compaction_start_ts", time.time())))
+        state["in_compaction"] = False
+        err_msg = str(evt.get("errorMessage") or "")
+        if evt.get("aborted") or err_msg:
+            state["consecutive_compaction_errors"] = int(state.get("consecutive_compaction_errors", 0)) + 1
+            _w(f"\033[1;31m❌ Auto-Compaction fallida ({dt_comp:.1f}s): {err_msg or 'abortada'}\033[0m\n")
+        else:
+            state["consecutive_compaction_errors"] = 0
+            _w(f"\033[1;32m✓ Contexto compactado cleanly ({dt_comp:.1f}s)\033[0m\n")
         return
 
     if etype == "turn_end":
@@ -1341,9 +1597,26 @@ def render_pi_json_event(evt: dict, state: dict, out=None) -> None:
             for b in content
             if isinstance(b, dict) and b.get("type") == "thinking"
         )
-        state["last_stop_reason"] = str(msg.get("stopReason", "") or "")
+        stop_reason = str(msg.get("stopReason", "") or "")
+        err_msg = str(msg.get("errorMessage", "") or "")
+        state["last_stop_reason"] = stop_reason
+        state["last_error_message"] = err_msg
         state["last_had_tool_or_text"] = has_tool_or_text
         state["last_thinking_tail"] = think_tail
+        state["turns_in_round"] = int(state.get("turns_in_round", 0)) + 1
+        state["total_turns"] = int(state.get("total_turns", 0)) + 1
+        state["in_compaction"] = False
+        if stop_reason == "error":
+            state["consecutive_api_errors"] = int(state.get("consecutive_api_errors", 0)) + 1
+            state["consecutive_length_stops"] = 0
+            _w(f"\n\033[1;31m❌ Error en Turno {state.get('turn_idx', 1)}: {err_msg or 'error de modelo'}\033[0m\n")
+        elif stop_reason == "length":
+            state["consecutive_api_errors"] = 0
+            state["consecutive_length_stops"] = int(state.get("consecutive_length_stops", 0)) + 1
+            _w(f"\n\033[1;33m⚠️ Turno {state.get('turn_idx', 1)} truncado por límite de salida (stop=length)\033[0m\n")
+        else:
+            state["consecutive_api_errors"] = 0
+            state["consecutive_length_stops"] = 0
         in_t = (
             int(usage.get("input", 0) or 0)
             + int(usage.get("cacheRead", 0) or 0)
@@ -1406,16 +1679,22 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
     print(c_cyan(f"========================================================"))
     print(f"📦 Tamaño: {get_split_group_size_bytes(model_path) / (1024**3):.2f} GB")
     print(f"🧠 Pi Thinking Budget: High (8,192 tokens)")
-    print(f"🥧 Compaction: Activa (reserveTokens=16k, keepRecent=20k)")
     budget_str = f"{max_session_tokens:,} tokens" if max_session_tokens and max_session_tokens > 0 else "Ilimitado (∞ — el agente decide cuándo terminar; Ctrl+C para interrumpir)"
     print(f"🎯 Presupuesto de Sesión: {budget_str}")
 
 
-    print(c_blue("\n✦ Levantando llama-server con aceleración Vulkan y preset calibrado..."))
+    print(c_blue("\n✦ Verificando servidor llama-server en :1234 / iniciando con preset calibrado..."))
     ok, preset_info = start_server_for_model(model_path)
     if not ok:
+        if preset_info == "CANCELLED_KEEP_EXISTING":
+            return {"interrupted": True, "kept_existing_server": True}
         print(c_red(f"❌ Error al iniciar servidor: {preset_info}"))
         return None
+
+    raw_runtime_ctx = int(preset_info.get("AI_CTX_SIZE", str(MIN_ARENA_CTX_SIZE))) if isinstance(preset_info, dict) else MIN_ARENA_CTX_SIZE
+    real_ctx = raw_runtime_ctx if (isinstance(preset_info, dict) and preset_info.get("_reused_existing_server")) else max(MIN_ARENA_CTX_SIZE, raw_runtime_ctx)
+    agent_dir, pi_cfg = _ensure_pi_arena_agent_dir(real_ctx)
+    print(f"🥧 Compaction Pi sincronizada: ctx={pi_cfg['contextWindow']:,} | reserve={pi_cfg['reserveTokens']:,} | keepRecent={pi_cfg['keepRecentTokens']:,} | maxTurn={pi_cfg['maxTokens']:,}")
 
 
     model_safe_dir = RESULTS_DIR / split_base_stem(model_name)
@@ -1447,7 +1726,7 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
 
     pi_prompt = (
         "Eres un ingeniero senior de videojuegos web y diseñador UI trabajando en el harness real ARENA V2.\n"
-        "Ya estás ubicado dentro del directorio de trabajo actual (`./`). NO ejecutes `cd /C:/...`; usa directamente rutas relativas (`snake.html`).\n"
+        "Ya estás ubicado dentro del directorio de trabajo actual (`./`). NO ejecutes `cd /C:/...` ni inspecciones/modifiques `verify_snake.py`; empieza directamente creando `./snake.html` con `write` y valídalo con `python verify_snake.py snake.html`.\n"
         "REGLA CRÍTICA DE FORMATO: Mantén tu `<think>` breve (< 300 palabras), CIERRA siempre `</think>` antes de invocar herramientas y NUNCA escribas código completo ni etiquetas `<tool_call>` dentro de `<think>`. Antes de cada herramienta y tras cada edición/prueba, narra brevemente en español qué archivo vas a tocar, qué cambias y por qué.\n\n"
         "MISIÓN: Construir un juego arcade Snake retro cyberpunk visualmente pulido, jugable y completo en `./snake.html` (HTML + CSS + JS autocontenido, cero dependencias externas).\n\n"
         "REQUISITOS DE CALIDAD VISUAL Y JUGABILIDAD:\n"
@@ -1469,12 +1748,11 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
 
     t0 = time.time()
     import hashlib
-    import shutil
-    import threading
     harness_bin = _ensure_harness_python_shims()
     env = os.environ.copy()
     env["LLAMA_BASE_URL"] = "http://127.0.0.1:1234"
     env["PI_OFFLINE"] = "1"
+    env["PI_CODING_AGENT_DIR"] = str(agent_dir)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     py_dir = str(Path(sys.executable).resolve().parent)
@@ -1488,6 +1766,9 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
         ]
         extra_paths.extend(str(p) for p in git_bash_candidates if p.exists())
     env["PATH"] = os.pathsep.join(extra_paths) + os.pathsep + env.get("PATH", "")
+
+    has_rg = (harness_bin / "rg").exists() or bool(shutil.which("rg", path=env["PATH"]))
+    pi_tools = "read,write,edit,bash,powershell,grep,ls" if has_rg else "read,write,edit,bash,powershell,ls"
 
     pi_cli_js = Path.home() / "AppData" / "Roaming" / "npm" / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "bundle" / "cli.js"
     node_exe = shutil.which("node", path=env["PATH"])
@@ -1504,26 +1785,40 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
         "--model", "localmodel",
         "--mode", "json",
         "--thinking", "high",
-        "--tools", "read,write,edit,bash,powershell,grep,ls",
+        "--tools", pi_tools,
         "--no-extensions",
         "--no-mcp",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-context-files",
         "--session", str(pi_session_file),
         "--approve",
     ]
 
     max_pi_wall_seconds = int(os.environ.get("AI_ARENA_PI_TIMEOUT", "0") or 0)
     max_pi_wakeups = int(os.environ.get("AI_ARENA_PI_MAX_ROUNDS", "6") or 6)
+    max_pi_turns_per_round = int(os.environ.get("AI_ARENA_PI_MAX_TURNS_ROUND", "12") or 0)
+    max_pi_total_turns = int(os.environ.get("AI_ARENA_PI_MAX_TURNS", "24") or 0)
+    max_no_progress_turns = int(os.environ.get("AI_ARENA_PI_STALL_TURNS", "4") or 0)
+    max_compactions_per_round = int(os.environ.get("AI_ARENA_PI_MAX_COMPACTIONS", "2") or 0)
     interrupted_by_user = False
     out_file = model_safe_dir / "snake.html"
-    stream_state: dict = {"cum_in": 0, "cum_out": 0}
+    stream_state: dict = {"cum_in": 0, "cum_out": 0, "total_turns": 0}
     round_idx = 1
     current_prompt = pi_prompt
     prev_fingerprint = None
     stagnation_count = 0
+    no_score_gain_rounds = 0
     best_score = -1
     best_code = ""
     best_passed: list[str] = []
     best_failed: list[str] = []
+
+    def _file_sha1(path: Path) -> str:
+        if not path.exists():
+            return ""
+        return hashlib.sha1(path.read_bytes()).hexdigest()[:12]
 
     print(c_green("\n✦ Lanzando agente Pi (Arena V2 Real Harness) con streaming token-a-token en vivo...\n"))
     try:
@@ -1533,9 +1828,20 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
 
             proc = None
             stderr_thread = None
+            stdout_thread = None
             round_cmd = pi_base_cmd + pi_common_args + ["-p", current_prompt]
             stream_state["last_had_tool_or_text"] = True
             stream_state["last_thinking_tail"] = ""
+            stream_state["turns_in_round"] = 0
+            stream_state["consecutive_api_errors"] = 0
+            stream_state["consecutive_length_stops"] = 0
+            stream_state["round_compactions"] = 0
+            stream_state["in_compaction"] = False
+            last_code_hash = _file_sha1(out_file)
+            turns_without_code_change = 0
+            last_compaction_heartbeat = 0.0
+            hit_limit = False
+            round_aborted = False
             try:
                 proc = subprocess.Popen(
                     round_cmd,
@@ -1561,36 +1867,109 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
                 stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
                 stderr_thread.start()
 
-                hit_limit = False
-                if proc.stdout:
-                    for raw_line in proc.stdout:
+                eof_sentinel = object()
+                line_queue: queue.Queue = queue.Queue()
+
+                def _drain_stdout():
+                    try:
+                        if proc and proc.stdout:
+                            for raw_l in proc.stdout:
+                                line_queue.put(raw_l)
+                    finally:
+                        line_queue.put(eof_sentinel)
+
+                stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
+                stdout_thread.start()
+
+                while True:
+                    try:
+                        raw_line = line_queue.get(timeout=4.0)
+                    except queue.Empty:
+                        if stream_state.get("in_compaction"):
+                            now = time.time()
+                            if now - last_compaction_heartbeat >= 15.0:
+                                dt_comp = int(now - float(stream_state.get("compaction_start_ts", now)))
+                                print(c_yellow(f"⏳ [Auto-Compaction {dt_comp}s]: {_query_slot_progress()}..."), flush=True)
+                                last_compaction_heartbeat = now
+                        if proc.poll() is not None and line_queue.empty():
+                            break
+                        continue
+
+                    if raw_line is eof_sentinel:
+                        break
+
+                    if isinstance(raw_line, str):
                         line = raw_line.strip()
                         if line:
                             try:
                                 evt = json.loads(line)
                                 if isinstance(evt, dict):
                                     render_pi_json_event(evt, stream_state)
+                                    if evt.get("type") == "turn_end":
+                                        cur_code_hash = _file_sha1(out_file)
+                                        if cur_code_hash and cur_code_hash != last_code_hash:
+                                            turns_without_code_change = 0
+                                            last_code_hash = cur_code_hash
+                                        else:
+                                            turns_without_code_change += 1
                             except json.JSONDecodeError:
                                 print(raw_line, end="", flush=True)
 
-                        elapsed = time.time() - t0
-                        if max_pi_wall_seconds > 0 and elapsed >= max_pi_wall_seconds:
-                            print(c_yellow(f"\n⚠️ Timeout de Pi alcanzado ({max_pi_wall_seconds}s); deteniendo sesión de forma segura..."))
-                            proc.terminate()
-                            hit_limit = True
-                            break
-                        tot_stream = int(stream_state.get("cum_in", 0)) + int(stream_state.get("cum_out", 0))
-                        if max_session_tokens and max_session_tokens > 0 and tot_stream >= max_session_tokens:
-                            print(c_yellow(f"\n⚠️ Presupuesto máximo de {max_session_tokens:,} tokens alcanzado en Pi; deteniendo sesión..."))
-                            proc.terminate()
-                            hit_limit = True
-                            break
+                    elapsed = time.time() - t0
+                    if max_pi_wall_seconds > 0 and elapsed >= max_pi_wall_seconds:
+                        print(c_yellow(f"\n⚠️ Timeout de Pi alcanzado ({max_pi_wall_seconds}s); deteniendo sesión de forma segura..."))
+                        proc.terminate()
+                        hit_limit = True
+                        break
+                    tot_stream = int(stream_state.get("cum_in", 0)) + int(stream_state.get("cum_out", 0))
+                    if max_session_tokens and max_session_tokens > 0 and tot_stream >= max_session_tokens:
+                        print(c_yellow(f"\n⚠️ Presupuesto máximo de {max_session_tokens:,} tokens alcanzado en Pi; deteniendo sesión..."))
+                        proc.terminate()
+                        hit_limit = True
+                        break
+                    if int(stream_state.get("consecutive_api_errors", 0)) >= 2:
+                        print(c_red("\n⚠️ Abortando ronda: 2 errores API consecutivos (ej. contexto excedido o falla repetida)."))
+                        proc.terminate()
+                        round_aborted = True
+                        break
+                    if int(stream_state.get("consecutive_compaction_errors", 0)) >= 2:
+                        print(c_red("\n⚠️ Abortando sesión: Auto-Compaction falló 2 veces seguidas."))
+                        proc.terminate()
+                        hit_limit = True
+                        break
+                    if int(stream_state.get("consecutive_length_stops", 0)) >= 2:
+                        print(c_yellow("\n⚠️ Abortando ronda: 2 turnos consecutivos truncados por longitud (stop=length)."))
+                        proc.terminate()
+                        round_aborted = True
+                        break
+                    if max_compactions_per_round > 0 and int(stream_state.get("round_compactions", 0)) > max_compactions_per_round:
+                        print(c_yellow(f"\n⚠️ Abortando ronda: más de {max_compactions_per_round} compactaciones sin cerrar la tarea."))
+                        proc.terminate()
+                        round_aborted = True
+                        break
+                    if max_no_progress_turns > 0 and turns_without_code_change >= max_no_progress_turns:
+                        print(c_yellow(f"\n⚠️ Abortando ronda: {turns_without_code_change} turnos consecutivos sin modificar snake.html."))
+                        proc.terminate()
+                        round_aborted = True
+                        break
+                    if max_pi_turns_per_round > 0 and int(stream_state.get("turns_in_round", 0)) >= max_pi_turns_per_round:
+                        print(c_yellow(f"\n⚠️ Límite de {max_pi_turns_per_round} turnos en ronda {round_idx} alcanzado; cerrando ronda."))
+                        proc.terminate()
+                        round_aborted = True
+                        break
+                    if max_pi_total_turns > 0 and int(stream_state.get("total_turns", 0)) >= max_pi_total_turns:
+                        print(c_yellow(f"\n⚠️ Límite total de {max_pi_total_turns} turnos alcanzado en Arena V2; finalizando sesión."))
+                        proc.terminate()
+                        hit_limit = True
+                        break
 
                 if proc and proc.poll() is None:
                     try:
                         proc.wait(timeout=10)
                     except Exception:
                         proc.kill()
+                if stdout_thread:
+                    stdout_thread.join(timeout=2)
                 if stderr_thread:
                     stderr_thread.join(timeout=2)
             except KeyboardInterrupt:
@@ -1623,6 +2002,7 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
                     except Exception:
                         pass
 
+            prev_best_score = best_score
             code_str = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.exists() else ""
             score, _, passed, failed = evaluate_code_deep(code_str)
             if score >= best_score and code_str:
@@ -1630,6 +2010,12 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
                 best_code = code_str
                 best_passed = passed
                 best_failed = failed
+
+            if round_idx > 1:
+                if score > prev_best_score:
+                    no_score_gain_rounds = 0
+                else:
+                    no_score_gain_rounds += 1
 
             if interrupted_by_user or hit_limit or score == 100:
                 if score == 100:
@@ -1647,8 +2033,11 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
             thinking_tail = str(stream_state.get("last_thinking_tail", ""))
             leak_detected = (not stream_state.get("last_had_tool_or_text", True)) or ("<tool_call>" in thinking_tail) or ("</function>" in thinking_tail)
 
-            if stagnation_count >= 2:
-                print(c_yellow(f"\n⚠️ Pi no produjo nuevos cambios tras {stagnation_count} reanudaciones (puntuación actual: {score}/100). Finalizando sesión."))
+            if stagnation_count >= 2 or no_score_gain_rounds >= 2:
+                print(c_yellow(f"\n⚠️ Pi no mejoró la puntuación tras múltiples intentos (score actual: {score}/100, mejor: {best_score}/100). Finalizando sesión."))
+                break
+            if round_aborted and not code_str.strip():
+                print(c_yellow("\n⚠️ Pi no logró generar snake.html tras el aborto de ronda. Finalizando sesión."))
                 break
             if round_idx >= max_pi_wakeups:
                 break
@@ -1662,7 +2051,7 @@ def run_pi_agent_benchmark(model_path, max_session_tokens=MAX_TEST_TOKEN_BUDGET)
             )
             round_idx += 1
     finally:
-        kill_server()
+        _finalize_server_for_run(preset_info)
         try:
             if verifier_shim.exists():
                 verifier_shim.unlink()
@@ -1846,7 +2235,11 @@ def main():
     parser.add_argument("--all", action="store_true", help="Correr todos los modelos instalados")
     parser.add_argument("--pending", "--sin-benchmark", "--untested", action="store_true", help="Correr únicamente modelos que no tienen benchmark")
     parser.add_argument("--completed", "--con-benchmark", action="store_true", help="Correr únicamente modelos que ya tienen benchmark")
+    parser.add_argument("--replace-server", action="store_true", help="Detener automáticamente un servidor llama-server activo si tiene otro modelo")
     args = parser.parse_args()
+
+    if args.replace_server:
+        os.environ["AI_ARENA_REPLACE_SERVER"] = "1"
 
     set_arena_track(args.track)
 
@@ -1898,6 +2291,11 @@ def main():
         print(c_blue("╭──────────────────────────────────────────────────────────────╮"))
         print(c_blue("│") + c_yellow(f" ⚔️  AI-CLI ARENA {ARENA_TRACK.upper()}: TORNEO DE MODELOS & BENCHMARK HARNESS   ") + c_blue("│"))
         print(c_blue("╰──────────────────────────────────────────────────────────────╯"))
+        active_srv = _inspect_running_server(port=1234)
+        if active_srv is not None:
+            srv_model = Path(active_srv["model_path"]).name if active_srv.get("model_path") else (active_srv.get("model_alias") or "desconocido")
+            srv_ctx = f", ctx={active_srv['n_ctx']:,}" if active_srv.get("n_ctx") else ""
+            print(c_green(f"🟢 Servidor activo en :1234 -> {srv_model}{srv_ctx} (se reutilizará si eliges este modelo)"))
 
 
         print(f"\n{c_green(f'🏆 MODELOS CON BENCHMARK ({len(models_with_bench)} completados):')}")
@@ -2000,7 +2398,7 @@ def main():
         else:
             res = run_loop_engineering_benchmark(m, max_session_tokens=args.max_tokens)
 
-        if res:
+        if res and not res.get("kept_existing_server"):
             results.append(res)
         if isinstance(res, dict) and res.get("interrupted"):
             break
