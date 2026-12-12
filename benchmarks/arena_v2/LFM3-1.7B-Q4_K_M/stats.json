@@ -1,0 +1,36 @@
+{
+  "model": "LFM3-1.7B-Q4_K_M.gguf",
+  "harness_version": "v2",
+  "mode": "pi",
+  "interrupted": false,
+  "size_gb": 1.02,
+  "tokens": 260640,
+  "input_tokens": 211332,
+  "output_tokens": 49308,
+  "time_s": 12350.38,
+  "speed": 3.99,
+  "score": 55,
+  "disqualified": false,
+  "disqualified_reason": "",
+  "passed_checks": [
+    "Estructura HTML5 v\u00e1lida (+10)",
+    "Meta viewport para responsividad m\u00f3vil (+5)",
+    "Canvas 2D con contexto gr\u00e1fico inicializado (+10)",
+    "Bucle de juego (Game Loop) presente (+5)",
+    "Web Audio API sintetizada con desbloqueo audioCtx.resume() (+10)",
+    "Controles duales completos: Teclado (WASD/Flechas) + D-Pad t\u00e1ctil (+10)",
+    "R\u00e9cord persistente (High Score) en localStorage (+5)",
+    "Efectos visuales especiales (part\u00edculas / screen shake) (+5)"
+  ],
+  "failed_checks": [
+    "Error de sintaxis JS detectado por Node.js: ^",
+    "Error runtime en DOM estricto (Node): C:\\Users\\USUARIO\\AppData\\Local\\Temp\\tmpcd29w2no.js:370\n  });\n   ^\n\nSyntaxError: Unexpected token ')'\n    at wrapSafe (node:internal/modules/cjs/loader:1861:18)\n    at Module._compile (node:internal/modules/cjs/loader:1903:20)\n    at Object..js (node:",
+    "Tras onload + click inicial + teclas, no se activ\u00f3 ning\u00fan loop (setInterval/requestAnimationFrame).",
+    "[Navegador Real CDP] Excepci\u00f3n JS (l\u00ednea 285): SyntaxError: Unexpected token ')'",
+    "[Navegador Real CDP] Excepci\u00f3n JS (l\u00ednea 61): TypeError: game.pause is not a function",
+    "[Navegador Real CDP] El <canvas> permanece en blanco / sin p\u00edxeles dibujados tras intentar iniciar. Un overlay intercepta los clics sobre el bot\u00f3n Start."
+  ],
+  "iterations": 2,
+  "out_file": "C:\\Users\\USUARIO\\Documents\\ai-cli\\benchmarks\\arena_v2\\LFM3-1.7B-Q4_K_M\\snake.html",
+  "timestamp": "2026-12-06 18:25:28"
+}
