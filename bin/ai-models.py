@@ -241,11 +241,19 @@ def build_env_updates(
         "AI_REASONING": reasoning,
         "AI_THINKING_LEVEL": thinking_level,
         "AI_MAX_TOKENS": max_tokens,
+        "AI_BATCH_SIZE": preset.get("AI_BATCH_SIZE", ""),
+        "AI_UBATCH_SIZE": preset.get("AI_UBATCH_SIZE", ""),
+        "AI_CACHE_TYPE_K": preset.get("AI_CACHE_TYPE_K", ""),
+        "AI_CACHE_TYPE_V": preset.get("AI_CACHE_TYPE_V", ""),
         "AI_SPEC_TYPE": spec_type,
         "AI_MTP": "on" if spec_type == "draft-mtp" else "off",
         "AI_MODEL_DRAFT": model_draft,
         "AI_SPEC_DRAFT_N_MAX": draft_n_max,
         "AI_FIT": fit_mode,
+        "AI_MMPROJ": preset.get("AI_MMPROJ", ""),
+        "AI_TOP_P": preset.get("AI_TOP_P", ""),
+        "AI_TOP_K": preset.get("AI_TOP_K", ""),
+        "AI_TEMPERATURE": preset.get("AI_TEMPERATURE", ""),
         "AI_MIN_P": preset.get("AI_MIN_P", ""),
         "AI_PRESENCE_PENALTY": preset.get("AI_PRESENCE_PENALTY", ""),
         "AI_OVERRIDE_TENSOR": preset.get("AI_OVERRIDE_TENSOR", ""),
@@ -253,12 +261,6 @@ def build_env_updates(
         "AI_LAZY_MODE": preset.get("AI_LAZY_MODE", ""),
         "AI_MOE_CACHE_MIB": preset.get("AI_MOE_CACHE_MIB", ""),
     }
-    if preset.get("AI_TOP_P"):
-        updates["AI_TOP_P"] = preset["AI_TOP_P"]
-    if preset.get("AI_TOP_K"):
-        updates["AI_TOP_K"] = preset["AI_TOP_K"]
-    if preset.get("AI_TEMPERATURE"):
-        updates["AI_TEMPERATURE"] = preset["AI_TEMPERATURE"]
     return updates
 
 

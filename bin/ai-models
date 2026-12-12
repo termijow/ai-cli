@@ -507,6 +507,19 @@ if ! grep -q "^MODEL_REPO=" "$ENV_FILE"; then
     echo "MODEL_REPO=local/$SELECTED_MODEL" >> "$ENV_FILE"
 fi
 
+# Limpiar banderas específicas del modelo previo antes de sincronizar
+for _stale_pair in \
+    "AI_SPEC_TYPE:none" "AI_MTP:off" "AI_MODEL_DRAFT:" "AI_MMPROJ:" \
+    "AI_MIN_P:" "AI_PRESENCE_PENALTY:" "AI_OVERRIDE_TENSOR:" \
+    "AI_LOAD_MODE:" "AI_LAZY_MODE:" "AI_MOE_CACHE_MIB:" \
+    "AI_TOP_P:" "AI_TOP_K:" "AI_TEMPERATURE:"; do
+    _sk="${_stale_pair%%:*}"
+    _sv="${_stale_pair#*:}"
+    if grep -q "^${_sk}=" "$ENV_FILE"; then
+        sed -i "s|^${_sk}=.*|${_sk}=${_sv}|" "$ENV_FILE"
+    fi
+done
+
 # Guardar automáticamente la configuración como preset en presets/
 if command -v save_model_preset &>/dev/null; then
     # Ajuste dinámico de KV Cache y batch según tamaño
