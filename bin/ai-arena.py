@@ -354,6 +354,8 @@ def load_preset_for_model(model_name):
         ("gemma-4-e4b", "*gemma-4-E4B*.conf"),
         ("gemma-4-e2b", "*gemma-4-E2B*.conf"),
         ("ling-3", "*Ling-3.0*.conf"),
+        ("nanbeige4.3", "*Nanbeige4.3*.conf"),
+        ("nanbeige", "*Nanbeige*.conf"),
         ("minicpm5", "*MiniCPM5*.conf"),
         ("minicpm", "*MiniCPM*.conf"),
         ("qwen4-35b", "*Qwen4-35B*.conf"),
@@ -524,7 +526,11 @@ def _build_server_cmd(
 
     if not model_draft:
         m_lower = name.lower()
-        if "nemotron" in m_lower or "bolt" in m_lower:
+        if "nanbeige" in m_lower and "dflash" not in m_lower:
+            spec_type = "draft-dflash2"
+            model_draft = "Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf"
+            spec_draft_n_max = "7"
+        elif "nemotron" in m_lower or "bolt" in m_lower:
             spec_type = "draft-mtp"
             model_draft = "dflash-NVIDIA-Nemotron-3.5-Bolt-E4B-Q8_0.gguf"
         elif "gemma-4-e4b" in m_lower:
@@ -542,6 +548,9 @@ def _build_server_cmd(
                     "--spec-type", spec_type,
                     "--spec-draft-n-max", str(spec_draft_n_max),
                     "--model-draft", str(draft_found),
+                    "--n-gpu-layers-draft", str(gpu_layers),
+                    "--spec-draft-type-k", str(cache_k),
+                    "--spec-draft-type-v", str(cache_v),
                 ])
             else:
                 print(c_yellow(f"⚠️ Draft model '{model_draft}' no encontrado localmente; iniciando sin speculative draft."))

@@ -188,6 +188,13 @@ def resolve_auto_draft(model_name: str, all_drafts: dict) -> tuple:
     """
     m_lower = model_name.lower()
 
+    # 0. Nanbeige 4.3 3B -> DFlash2 (block_size=8 => draft-n-max=7)
+    if "nanbeige" in m_lower and "dflash" not in m_lower:
+        for d in all_drafts:
+            d_l = d.lower()
+            if "nanbeige" in d_l and "dflash" in d_l:
+                return "draft-dflash2", d, "7"
+
     # 1. NVIDIA Nemotron 3.5 Bolt -> DFlash Q8_0
     if "nemotron" in m_lower or "bolt" in m_lower:
         for d in all_drafts:
@@ -246,7 +253,7 @@ def build_env_updates(
         "AI_CACHE_TYPE_K": preset.get("AI_CACHE_TYPE_K", ""),
         "AI_CACHE_TYPE_V": preset.get("AI_CACHE_TYPE_V", ""),
         "AI_SPEC_TYPE": spec_type,
-        "AI_MTP": "on" if spec_type == "draft-mtp" else "off",
+        "AI_MTP": "on" if spec_type in ("draft-mtp", "draft-dflash2", "draft-dflash") else "off",
         "AI_MODEL_DRAFT": model_draft,
         "AI_SPEC_DRAFT_N_MAX": draft_n_max,
         "AI_FIT": fit_mode,
@@ -548,7 +555,11 @@ def main():
     print(f"{BLUE}│{NC}  {BOLD}2){NC} Draft MTP ({mtp_label})")
     print(f"{BLUE}│{NC}  {BOLD}3){NC} Draft Model (Modelo borrador auxiliar)")
     print(f"{BLUE}╰──────────────────────────────────────────────────────────╯{NC}")
-    spec_desc = f"{final_spec_type} -> {final_model_draft}" if final_model_draft else (f"{final_spec_type} (Nativo GGUF)" if final_spec_type == "draft-mtp" else final_spec_type)
+    spec_desc = (
+        f"{final_spec_type} -> {final_model_draft}"
+        if final_model_draft
+        else (f"{final_spec_type} (Nativo GGUF)" if final_spec_type in ("draft-mtp", "draft-dflash2", "draft-dflash") else final_spec_type)
+    )
     print(f"  Sugerido por Auto-Asociación: {CYAN}{spec_desc}{NC}\n")
 
     try:
@@ -565,7 +576,7 @@ def main():
         new_model_draft = ""
         new_draft_n_max = "3"
     elif turbo_opt == "2":
-        new_spec_type = "draft-mtp"
+        new_spec_type = final_spec_type if final_spec_type in ("draft-mtp", "draft-dflash2", "draft-dflash") else "draft-mtp"
         new_model_draft = final_model_draft
         new_draft_n_max = final_draft_n
     elif turbo_opt == "3":

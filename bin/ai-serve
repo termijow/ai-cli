@@ -454,6 +454,16 @@ if [[ "$AI_HARDWARE_MODE" == "INTEL" ]]; then
     fi
 fi
 
+# Cuantizar KV cache y offload del modelo draft cuando se usa --model-draft
+if [[ "$SPEC_TYPE" != "none" && -n "$DRAFT_PATH" ]]; then
+    if echo "$_test_run" | grep -q -- "--n-gpu-layers-draft"; then
+        EXTRA_FLAGS+=(--n-gpu-layers-draft "$GPU_LAYERS")
+    fi
+    if echo "$_test_run" | grep -q -- "--spec-draft-type-k"; then
+        EXTRA_FLAGS+=(--spec-draft-type-k "$CACHE_TYPE_K" --spec-draft-type-v "$CACHE_TYPE_V")
+    fi
+fi
+
 # 9. Ejecución directa de llama-server
 exec "$REAL_LLAMA_PATH" \
     --model "$MODEL_PATH" \

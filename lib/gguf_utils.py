@@ -15,6 +15,7 @@ def is_auxiliary_gguf(filename: str) -> bool:
     return (
         lower.startswith("mtp-")
         or lower.startswith("dflash-")
+        or "dflash" in lower
         or "mmproj" in lower
         or "imatrix" in lower
         or "-draft" in lower

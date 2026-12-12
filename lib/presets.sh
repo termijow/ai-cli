@@ -67,6 +67,8 @@ find_preset_file() {
         for f in "$PRESETS_DIR"/*Ling-3.0*.conf; do match="$f"; break; done
     elif [[ "$stem" =~ MiniCPM5|minicpm5 ]]; then
         for f in "$PRESETS_DIR"/*MiniCPM5*.conf; do match="$f"; break; done
+    elif [[ "$stem" =~ Nanbeige|nanbeige ]]; then
+        for f in "$PRESETS_DIR"/*Nanbeige*.conf; do match="$f"; break; done
     elif [[ "$stem" =~ Ternary-Bonsai|bonsai ]]; then
         for f in "$PRESETS_DIR"/*Ternary-Bonsai*.conf; do match="$f"; break; done
     fi
