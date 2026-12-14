@@ -58,9 +58,18 @@ from savings_tracker import (
     sync_all_sessions,
 )
 from snake_verifier import evaluate_snake_html
+from vals_evaluator import (
+    DEFAULT_PORTAL_URL,
+    DOMAIN_LABELS,
+    build_portal_payload,
+    push_vals_to_portal,
+    run_vals_suite_live,
+)
 
 MODELS_DIR = PROJECT_ROOT / "models"
 PRESETS_DIR = PROJECT_ROOT / "presets"
+VALS_SUITE_FILE = PROJECT_ROOT / "benchmarks" / "vals_suite.json"
+VALS_RESULTS_DIR = PROJECT_ROOT / "benchmarks" / "vals_results"
 ARENA_TRACK = "v2"
 RESULTS_DIR = PROJECT_ROOT / "benchmarks" / "arena_v2"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -2303,9 +2312,188 @@ def print_and_save_leaderboard(results):
     print(c_green(f"📊 Tabla guardada en Markdown: {md_file}"))
 
 
+def _detect_local_gpu_label() -> str:
+    hw_mode = os.environ.get("AI_HARDWARE_MODE", "").strip().upper()
+    if hw_mode == "INTEL":
+        return "Intel Core Ultra iGPU (Vulkan/OpenCL)"
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).strip()
+        if out:
+            return out.splitlines()[0].strip()
+    except Exception:
+        pass
+    if hw_mode:
+        return f"Local {hw_mode}"
+    return "AMD RX 6600 / Local GPU"
+
+
+def print_and_save_vals_leaderboard(results: list[dict]) -> None:
+    VALS_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    all_runs: list[dict] = []
+    for stats_path in sorted(VALS_RESULTS_DIR.glob("*/stats.json")):
+        try:
+            all_runs.append(json.loads(stats_path.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    if not all_runs and results:
+        all_runs = results
+    if not all_runs:
+        return
+
+    all_runs.sort(
+        key=lambda x: (x.get("overall_score", 0.0), x.get("intelligence_index", 0.0), x.get("avg_tps", 0.0)),
+        reverse=True,
+    )
+
+    print(f"\n{c_blue('╔════════════════════════════════════════════════════════════════════════════════════════════════════════╗')}")
+    print(f"{c_blue('║')} {c_yellow('📊 VALS LOCAL INDEX & PUNTAJE GENERAL (ARTIFICIAL ANALYSIS PARA MODELOS LOCALES)')}                  {c_blue('║')}")
+    print(f"{c_blue('╠════════════════════════════════════════════════════════════════════════════════════════════════════════╣')}")
+    print(
+        f"{'#':<3} | {'Modelo':<28} | {'General':<8} | {'Vals':<6} | {'Cód':<5} | {'Mat':<5} | "
+        f"{'Raz':<5} | {'Red':<5} | {'Con':<5} | {'JSON':<5} | {'tok/s':<8}"
+    )
+    print("-" * 106)
+
+    md_lines = [
+        "# 📊 Vals Local Index & Puntaje General (ai-cli)",
+        "",
+        "| # | Modelo | Puntaje General | Vals Index | Código | Mate | Razon. | Redacción | Conoc. | JSON | Velocidad | GPU |",
+        "|:---:|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---|",
+    ]
+    for idx, r in enumerate(all_runs, 1):
+        ds = r.get("domain_scores", {})
+        name = str(r.get("model", ""))
+        overall = float(r.get("overall_score", 0.0))
+        intel = float(r.get("intelligence_index", 0.0))
+        tps = float(r.get("avg_tps", 0.0))
+        print(
+            f"{idx:<3} | {name[:28]:<28} | {c_yellow(f'{overall:>6.1f}')}   | {intel:>5.1f} | "
+            f"{ds.get('code', 0):>4.0f}% | {ds.get('math', 0):>4.0f}% | {ds.get('reasoning', 0):>4.0f}% | "
+            f"{ds.get('writing', 0):>4.0f}% | {ds.get('knowledge', 0):>4.0f}% | {ds.get('agentic', 0):>4.0f}% | "
+            f"{c_green(f'{tps:>5.1f}t/s')}"
+        )
+        md_lines.append(
+            f"| {idx} | **{name}** | **{overall:.1f}** | {intel:.1f} | "
+            f"{ds.get('code', 0):.0f}% | {ds.get('math', 0):.0f}% | {ds.get('reasoning', 0):.0f}% | "
+            f"{ds.get('writing', 0):.0f}% | {ds.get('knowledge', 0):.0f}% | {ds.get('agentic', 0):.0f}% | "
+            f"{tps:.1f} tok/s | {r.get('gpu_measured', 'local')} |"
+        )
+    print(c_blue("╚════════════════════════════════════════════════════════════════════════════════════════════════════════╝\n"))
+
+    lb_file = VALS_RESULTS_DIR / "VALS_LEADERBOARD.md"
+    lb_file.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    print(c_green(f"📊 Leaderboard Vals guardado en: {lb_file}"))
+
+
+def run_vals_benchmark(model_path: Path, push_portal_url: str = "", portal_key: str = "") -> dict:
+    """Run the 24-task multi-domain Vals suite against model_path via llama-server."""
+    if not VALS_SUITE_FILE.exists():
+        print(c_red(f"❌ No existe {VALS_SUITE_FILE}"))
+        return {"model": model_path.name, "score": 0, "time_s": 0.0, "tokens": 0, "speed": 0.0}
+
+    ok, preset_or_err = start_server_for_model(model_path)
+    if not ok:
+        if preset_or_err == "CANCELLED_KEEP_EXISTING":
+            return {"model": model_path.name, "score": 0, "time_s": 0.0, "tokens": 0, "speed": 0.0, "kept_existing_server": True}
+        print(c_red(f"❌ Error iniciando servidor para {model_path.name}: {preset_or_err}"))
+        return {"model": model_path.name, "model_name": model_path.name, "score": 0, "overall_score": 0.0, "intelligence_index": 0.0, "time_s": 0.0, "tokens": 0, "speed": 0.0}
+
+    preset = preset_or_err if isinstance(preset_or_err, dict) else {}
+    reused_server = bool(preset.get("_reused_existing_server"))
+    tasks = json.loads(VALS_SUITE_FILE.read_text(encoding="utf-8"))
+    size_bytes = get_split_group_size_bytes(model_path)
+    est_vram_8k_mib = (size_bytes / (1024 * 1024)) * 1.05 + 750.0
+    gpu_label = _detect_local_gpu_label()
+
+    print(c_cyan(f"\n📊 Ejecutando Vals Multi-Domain Index ({len(tasks)} tareas) en {c_bold(model_path.name)} [{gpu_label}]..."))
+
+    def _on_progress(idx: int, total: int, tid: str, passed: bool, tps: float) -> None:
+        badge = c_green("PASS") if passed else c_red("FAIL")
+        spd = f" ({tps:.1f} tok/s)" if tps > 0 else ""
+        print(f"  [{idx:02d}/{total:02d}] {tid:<30} -> {badge}{spd}")
+
+    try:
+        vals_res = run_vals_suite_live(
+            "http://127.0.0.1:1234",
+            tasks,
+            vram_total_8k_mib=est_vram_8k_mib,
+            progress_cb=_on_progress,
+        )
+    except KeyboardInterrupt:
+        print(c_yellow("\n⚠️ Evaluación Vals interrumpida por el usuario."))
+        return {"model": model_path.name, "score": 0, "time_s": 0.0, "tokens": 0, "speed": 0.0, "interrupted": True}
+    finally:
+        if not reused_server:
+            kill_server()
+
+    stem = split_base_stem(model_path.name)
+    out_dir = VALS_RESULTS_DIR / stem
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    summary_record = {
+        "model": model_path.name,
+        "stem": stem,
+        "mode": "vals",
+        "gpu_measured": gpu_label,
+        "overall_score": vals_res["overall_score"],
+        "intelligence_index": vals_res["intelligence_index"],
+        "score": vals_res["overall_score"],
+        "eval_pass_rate": vals_res["eval_pass_rate"],
+        "domain_scores": vals_res["domain_scores"],
+        "avg_tps": vals_res["avg_tps"],
+        "speed": vals_res["avg_tps"],
+        "pp512_tps": vals_res["pp512_tps"],
+        "ttft_ms": vals_res["ttft_ms"],
+        "total_tokens": vals_res["total_tokens"],
+        "tokens": vals_res["total_tokens"],
+        "time_s": vals_res["elapsed_s"],
+        "passed_count": vals_res["passed_count"],
+        "total_count": vals_res["total_count"],
+        "eval_tasks_detail": vals_res["eval_tasks_detail"],
+        "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    stats_file = out_dir / "stats.json"
+    stats_file.write_text(json.dumps(summary_record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    print(f"\n  {c_bold('Resultados por Área:')}")
+    for dom_k, dom_label in DOMAIN_LABELS.items():
+        sc = vals_res["domain_scores"].get(dom_k, 0.0)
+        print(f"    • {dom_label:<22}: {c_yellow(f'{sc:5.1f}%')}")
+    print(
+        f"\n  🏆 {c_bold('Vals Intelligence Index')}: {c_cyan(str(vals_res['intelligence_index']) + '/100')} | "
+        f"{c_bold('Puntaje General')}: {c_green(str(vals_res['overall_score']) + '/100')} | "
+        f"{c_bold('Velocidad Media')}: {vals_res['avg_tps']:.1f} tok/s"
+    )
+
+    if push_portal_url:
+        payload = build_portal_payload(
+            model_name=model_path.name,
+            gguf_file=model_path.name,
+            file_size_bytes=size_bytes,
+            preset=preset,
+            vals_summary=vals_res,
+            gpu_measured=gpu_label,
+        )
+        try:
+            print(c_cyan(f"\n🌐 Enviando resultados a {push_portal_url.rstrip('/')}/api/benchmarks/submit ..."))
+            resp = push_vals_to_portal(payload, portal_url=push_portal_url, api_key=portal_key)
+            print(c_green(f"✅ Publicado en AI-Portal ({resp.get('action', 'ok')}): {resp.get('intelligence_url', push_portal_url)}"))
+        except Exception as exc:
+            print(c_red(f"❌ No se pudo enviar a AI-Portal ({push_portal_url}): {exc}"))
+
+    return summary_record
+
+
 def resolve_arena_mode_runner(mode_opt: str | None, track: str = "v2") -> str:
-    """Resolve user/CLI mode selection into canonical runner: 'pi', 'loop', or 'single'."""
+    """Resolve user/CLI mode selection into canonical runner: 'pi', 'loop', 'single', or 'vals'."""
     raw = (mode_opt or "").strip().lower()
+    if raw in ("4", "vals", "intelligence", "artificial-analysis"):
+        return "vals"
     if raw in ("pi", "agent", "v2"):
         return "pi"
     if raw in ("loop", "tdd"):
@@ -2328,7 +2516,10 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description="AI Arena v2: Torneo de Modelos Locales")
     parser.add_argument("--model", type=str, default=None, help="Nombre o substring del modelo a evaluar")
-    parser.add_argument("--mode", type=str, choices=["1", "2", "3", "pi", "loop", "single"], default=None, help="En v2: 1/pi=Agente Pi real [default], 2/loop=Loop TDD, 3/single=Single-Shot")
+    parser.add_argument("--suite", type=str, choices=["arena", "vals"], default="arena", help="Suite: arena (Snake CDP [default]) o vals (Multi-Dominio tipo Artificial Analysis)")
+    parser.add_argument("--mode", type=str, choices=["1", "2", "3", "4", "pi", "loop", "single", "vals"], default=None, help="Modo: 1/pi=Agente Pi, 2/loop=Loop TDD, 3/single=Single-Shot, 4/vals=Vals Multi-Domain Index")
+    parser.add_argument("--push-portal", nargs="?", const=DEFAULT_PORTAL_URL, default="", help=f"Publicar métricas Vals al servidor AI-Portal (default: {DEFAULT_PORTAL_URL})")
+    parser.add_argument("--portal-key", type=str, default=os.environ.get("AI_PORTAL_INGEST_KEY", ""), help="API key opcional para --push-portal")
     parser.add_argument("--track", type=str, choices=["v2", "v1"], default="v2", help="Track de Arena (v2=Real Agent + Chrome CDP [default], v1=legacy)")
     parser.add_argument("--max-tokens", type=int, default=MAX_TEST_TOKEN_BUDGET, help="Presupuesto máximo de tokens por sesión (0 = ilimitado estilo TUI [default])")
     parser.add_argument("--all", action="store_true", help="Correr todos los modelos instalados")
@@ -2476,21 +2667,28 @@ def main():
             print(f"  1) {c_green('🥧 Arena V2 Real Agent Harness (Pi Coding Agent)')} (Edición quirúrgica read/edit/write + verify_snake.py Chrome CDP, budget ∞) [DEFAULT / RECOMENDADO]")
             print(f"  2) {c_cyan('🔄 Loop Engineering TDD')} (Re-generación completa por iteración, budget ∞, fallback sin tools)")
             print(f"  3) {c_yellow('⚡ Single-Shot')} (1 pasada directa evaluada con Chrome CDP + DOM)")
+            print(f"  4) {c_blue('📊 Vals Multi-Domain Index')} (24 pruebas: Código Python/SQLite, Mate, Lógica, Redacción, JSON -> Puntaje General)")
         else:
             print(f"  1) {c_green('🔄 Loop Engineering Harness')} (Auto-testing iterativo TDD, 100k budget, auto-compaction) [RECOMENDADO v1]")
             print(f"  2) {c_cyan('🥧 Pi Coding Agent Harness')} (Agente Pi con edit/write/bash + verify_snake.py)")
             print(f"  3) {c_yellow('⚡ Single-Shot')} (1 pasada directa)")
+            print(f"  4) {c_blue('📊 Vals Multi-Domain Index')} (24 pruebas multi-área tipo Artificial Analysis)")
 
 
-        mode_opt = input("\nElige el modo [1/2/3, Enter=1]: ").strip()
+        default_m = "4" if args.suite == "vals" else "1"
+        mode_opt = input(f"\nElige el modo [1/2/3/4, Enter={default_m}]: ").strip()
         if not mode_opt:
-            mode_opt = "1"
+            mode_opt = default_m
 
 
+    if args.suite == "vals" and not mode_opt:
+        mode_opt = "vals"
     runner_kind = resolve_arena_mode_runner(mode_opt, track=ARENA_TRACK)
     results = []
     for m in selected_models:
-        if runner_kind == "pi":
+        if runner_kind == "vals":
+            res = run_vals_benchmark(m, push_portal_url=args.push_portal, portal_key=args.portal_key)
+        elif runner_kind == "pi":
             res = run_pi_agent_benchmark(m, max_session_tokens=args.max_tokens)
         elif runner_kind == "single":
             res = run_single_shot_benchmark(m)
@@ -2503,7 +2701,10 @@ def main():
             break
 
 
-    print_and_save_leaderboard(results)
+    if runner_kind == "vals":
+        print_and_save_vals_leaderboard(results)
+    else:
+        print_and_save_leaderboard(results)
 
 
 if __name__ == "__main__":
