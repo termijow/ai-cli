@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
+import platform
 import re
 import sqlite3
 import subprocess
@@ -15,22 +17,37 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
+try:
+    from .vending_sim import (
+        calc_cost_usd_1_5,
+        run_vending_simulation,
+        stream_chat_completion,
+    )
+except ImportError:
+    from vending_sim import (
+        calc_cost_usd_1_5,
+        run_vending_simulation,
+        stream_chat_completion,
+    )
+
 
 DEFAULT_PORTAL_URL = "https://ai-portal.prismabitetesting.xyz"
 
 DOMAIN_WEIGHTS: dict[str, float] = {
-    "code": 0.25,
-    "math": 0.20,
-    "reasoning": 0.20,
-    "writing": 0.15,
+    "code": 0.22,
+    "math": 0.16,
+    "reasoning": 0.16,
+    "writing": 0.12,
     "knowledge": 0.10,
     "agentic": 0.10,
+    "commerce": 0.14,
 }
 
 DOMAIN_LABELS: dict[str, str] = {
     "code": "Código Ejecutable",
     "math": "Matemáticas",
     "reasoning": "Razonamiento",
+    "commerce": "Sim. Capital ($500→$)",
     "writing": "Redacción (IFEval)",
     "knowledge": "Conocimiento",
     "agentic": "Agéntico & JSON",
@@ -284,16 +301,28 @@ def compute_vals_summary(
     avg_tps: float,
     vram_total_8k_mib: float,
     kl_divergence: float | None = None,
+    commerce_score: float | None = None,
 ) -> dict[str, Any]:
-    """Compute domain_scores, intelligence_index, and holistic overall_score."""
+    """Compute domain_scores, intelligence_index, token economics, and holistic overall_score."""
     per_dom: dict[str, list[int]] = {}
     json_tot = json_ok = code_tot = code_ok = 0
     total = len(tasks_detail)
     passed = 0
+    total_in = 0
+    total_out = 0
+    total_reason = 0
+    total_cost = 0.0
+    total_dur = 0.0
 
     for item in tasks_detail:
         cat = str(item.get("category", "other"))
         ok = bool(item.get("passed"))
+        total_in += int(item.get("input_tokens", 0) or 0)
+        total_out += int(item.get("output_tokens", 0) or 0)
+        total_reason += int(item.get("reasoning_tokens", 0) or 0)
+        total_cost += float(item.get("cost_usd_1_5", 0.0) or 0.0)
+        total_dur += float(item.get("latency_s", 0.0) or 0.0)
+
         per_dom.setdefault(cat, [0, 0])
         per_dom[cat][0] += 1
         if ok:
@@ -312,6 +341,9 @@ def compute_vals_summary(
         cat: round((ok_cnt / tot_cnt) * 100.0, 1) if tot_cnt else 0.0
         for cat, (tot_cnt, ok_cnt) in per_dom.items()
     }
+    if commerce_score is not None:
+        domain_scores["commerce"] = round(max(0.0, min(100.0, commerce_score)), 1)
+
     weighted_sum = 0.0
     weight_tot = 0.0
     for dom, weight in DOMAIN_WEIGHTS.items():
@@ -335,6 +367,8 @@ def compute_vals_summary(
         max(0.0, min(100.0, 0.55 * intelligence_index + 0.20 * quality_score + 0.15 * speed_score + 0.10 * vram_score)),
         1,
     )
+    if total_cost == 0.0 and (total_in > 0 or total_out > 0):
+        total_cost = calc_cost_usd_1_5(total_in, total_out)
 
     return {
         "eval_pass_rate": eval_pass_rate,
@@ -346,7 +380,70 @@ def compute_vals_summary(
         "overall_score": overall_score,
         "passed_count": passed,
         "total_count": total,
+        "total_input_tokens": total_in,
+        "total_output_tokens": total_out,
+        "total_reasoning_tokens": total_reason,
+        "simulated_cost_usd_1_5": round(total_cost, 6),
+        "total_eval_duration_s": round(total_dur, 2),
     }
+
+
+class StreamingValsConsole:
+    """Live ANSI TUI console printing tokens, $1/$5 cost, TTFT, and per-task progress."""
+
+    def __init__(self, *, model_label: str = "", hardware_label: str = "", total_tasks: int = 25, stream_tokens: bool = True) -> None:
+        self.model_label = model_label
+        self.hardware_label = hardware_label
+        self.total_tasks = total_tasks
+        self.stream_tokens = stream_tokens
+        self._in_reason: bool | None = None
+        self.cum_in = 0
+        self.cum_out = 0
+        self.cum_cost = 0.0
+        self.started_at = time.time()
+
+    def on_task_start(self, idx: int, task_id: str, category: str) -> None:
+        self._in_reason = None
+        if self.stream_tokens:
+            elapsed = time.time() - self.started_at
+            print(
+                f"\n\033[1;34m┌─ [{idx:02d}/{self.total_tasks:02d}] {category.upper():<10} │ {task_id} "
+                f"│ Acum: In {self.cum_in:,} · Out {self.cum_out:,} · ${self.cum_cost:.5f} ($1/$5) · {elapsed:.0f}s ─┐\033[0m"
+            )
+
+    def on_token(self, tok: str, is_reasoning: bool) -> None:
+        if not self.stream_tokens or not tok:
+            return
+        if is_reasoning and self._in_reason is not True:
+            self._in_reason = True
+            sys.stdout.write("\033[2;36m[💭 <think>] ")
+        elif (not is_reasoning) and self._in_reason is not False:
+            if self._in_reason is True:
+                sys.stdout.write("\033[0m\n")
+            self._in_reason = False
+            sys.stdout.write("\033[0;97m[💡 Salida] ")
+        sys.stdout.write(tok)
+        sys.stdout.flush()
+
+    def on_task_done(self, item: dict[str, Any]) -> None:
+        self.cum_in += int(item.get("input_tokens", 0) or 0)
+        self.cum_out += int(item.get("output_tokens", 0) or 0)
+        self.cum_cost += float(item.get("cost_usd_1_5", 0.0) or 0.0)
+        if self.stream_tokens:
+            sys.stdout.write("\033[0m\n")
+        ok = bool(item.get("passed"))
+        err = item.get("error", "")
+        badge = "\033[1;32mPASS ✓\033[0m" if ok else ("\033[1;33m" + err + "\033[0m" if err else "\033[1;31mFAIL ✗\033[0m")
+        extra = ""
+        if "final_net_worth_usd" in item:
+            extra = f" │ \033[1;33mCapital Final: ${item['final_net_worth_usd']:.2f} (ROI {item['roi_pct']:+.1f}%, Score {item['score']})\033[0m"
+        r_tok = int(item.get("reasoning_tokens", 0) or 0)
+        r_str = f" (💭 {r_tok})" if r_tok > 0 else ""
+        print(
+            f"\033[1;34m└─\033[0m {badge} │ In: {item.get('input_tokens', 0):,} tok · Out: {item.get('output_tokens', 0):,} tok{r_str} "
+            f"│ \033[1;32m${item.get('cost_usd_1_5', 0.0):.6f}\033[0m │ ⏱ {item.get('latency_s', 0.0):.2f}s "
+            f"│ TTFT {item.get('ttft_ms', 0.0):.0f}ms │ \033[1;36m{item.get('gen_tps', 0.0):.1f} tok/s\033[0m{extra}"
+        )
 
 
 def run_vals_suite_live(
@@ -356,73 +453,86 @@ def run_vals_suite_live(
     vram_total_8k_mib: float = 4096.0,
     request_timeout: int = 300,
     max_tokens: int = 3072,
+    include_vending_sim: bool = True,
+    stream_tokens: bool = True,
+    console: StreamingValsConsole | None = None,
     progress_cb: Callable[[int, int, str, bool, float, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run all Vals tasks against an active OpenAI-compatible local llama-server."""
+    """Run all Vals tasks + Vending Capital Simulation with live token streaming."""
+    total_steps = len(tasks) + (1 if include_vending_sim else 0)
+    tui = console or StreamingValsConsole(total_tasks=total_steps, stream_tokens=stream_tokens)
+
     tasks_detail: list[dict[str, Any]] = []
     speeds: list[float] = []
     ttfts: list[float] = []
     prompt_tps_list: list[float] = []
-    total_tokens = 0
     started_at = time.time()
 
     for idx, task in enumerate(tasks, 1):
-        payload = json.dumps(
-            {
-                "model": "localmodel",
-                "messages": [{"role": "user", "content": task["prompt"]}],
-                "temperature": 0.0,
-                "max_tokens": max_tokens,
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            f"{server_url.rstrip('/')}/v1/chat/completions",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        ok = False
-        pred_tps = 0.0
-        err_msg = ""
-        t0 = time.time()
-        try:
-            with urllib.request.urlopen(req, timeout=request_timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            elapsed_req = max(0.01, time.time() - t0)
-            msg = data["choices"][0]["message"]
-            content = msg.get("content") or ""
-            if not content.strip() and msg.get("reasoning_content"):
-                content = str(msg["reasoning_content"])
-            ok = evaluate_single_task(task, content)
+        tid = str(task.get("id", f"task-{idx}"))
+        cat = str(task.get("category", "other"))
+        tui.on_task_start(idx, tid, cat)
 
-            usage = data.get("usage") or {}
-            timings = data.get("timings") or {}
-            comp_tokens = int(usage.get("completion_tokens") or timings.get("predicted_n") or 0)
-            total_tokens += comp_tokens + int(usage.get("prompt_tokens") or 0)
-            pred_tps = float(timings.get("predicted_per_second") or (comp_tokens / elapsed_req if comp_tokens else 0.0))
-            prompt_tps = float(timings.get("prompt_per_second") or 0.0)
-            prompt_ms = float(timings.get("prompt_ms") or 0.0)
-            if pred_tps > 0:
-                speeds.append(pred_tps)
-            if prompt_tps > 0:
-                prompt_tps_list.append(prompt_tps)
-            if prompt_ms > 0:
-                ttfts.append(prompt_ms)
-        except Exception as exc:
-            ok = False
-            err_msg = type(exc).__name__ if "timed out" not in str(exc).lower() else f"TIMEOUT({request_timeout}s)"
+        res = stream_chat_completion(
+            server_url,
+            [{"role": "user", "content": task["prompt"]}],
+            max_tokens=max_tokens,
+            temperature=0.0,
+            timeout_s=request_timeout,
+            on_token=tui.on_token if stream_tokens else None,
+        )
+        ok = False if res.error else evaluate_single_task(task, res.raw_combined)
+        if res.gen_tps > 0 and not res.error:
+            speeds.append(res.gen_tps)
+        if res.prompt_tps > 0:
+            prompt_tps_list.append(res.prompt_tps)
+        if res.ttft_ms > 0:
+            ttfts.append(res.ttft_ms)
 
         detail_item: dict[str, Any] = {
-            "id": str(task.get("id", f"task-{idx}")),
-            "category": str(task.get("category", "other")),
+            "id": tid,
+            "category": cat,
             "check_type": str(task.get("check_type", "")),
             "passed": ok,
+            "score": 100.0 if ok else 0.0,
+            "input_tokens": res.input_tokens,
+            "output_tokens": res.output_tokens,
+            "reasoning_tokens": res.reasoning_tokens,
+            "cost_usd_1_5": res.cost_usd_1_5,
+            "latency_s": res.latency_s,
+            "ttft_ms": res.ttft_ms,
+            "gen_tps": res.gen_tps,
         }
-        if err_msg:
-            detail_item["error"] = err_msg
+        if res.error:
+            detail_item["error"] = res.error
         tasks_detail.append(detail_item)
+        tui.on_task_done(detail_item)
         if progress_cb:
-            progress_cb(idx, len(tasks), str(task.get("id", "")), ok, pred_tps, err_msg)
+            progress_cb(idx, total_steps, tid, ok, res.gen_tps, res.error)
+
+    vending_net_worth: float | None = None
+    vending_roi: float | None = None
+    commerce_score: float | None = None
+
+    if include_vending_sim:
+        tui.on_task_start(total_steps, "commerce-vending-capital-sim-25", "commerce")
+        v_res = run_vending_simulation(
+            server_url,
+            request_timeout=request_timeout,
+            max_tokens=2048,
+            on_token=tui.on_token if stream_tokens else None,
+        )
+        commerce_score = float(v_res["score"])
+        vending_net_worth = float(v_res["final_net_worth_usd"])
+        vending_roi = float(v_res["roi_pct"])
+        if v_res.get("gen_tps", 0) > 0:
+            speeds.append(float(v_res["gen_tps"]))
+        if v_res.get("ttft_ms", 0) > 0:
+            ttfts.append(float(v_res["ttft_ms"]))
+        tasks_detail.append(v_res)
+        tui.on_task_done(v_res)
+        if progress_cb:
+            progress_cb(total_steps, total_steps, str(v_res["id"]), bool(v_res["passed"]), float(v_res["gen_tps"]), str(v_res.get("error", "")))
 
     elapsed_s = round(time.time() - started_at, 2)
     avg_tps = round(sum(speeds) / len(speeds), 2) if speeds else 0.0
@@ -433,14 +543,17 @@ def run_vals_suite_live(
         tasks_detail,
         avg_tps=avg_tps,
         vram_total_8k_mib=vram_total_8k_mib,
+        commerce_score=commerce_score,
     )
     summary.update(
         {
             "avg_tps": avg_tps,
             "pp512_tps": pp_tps,
             "ttft_ms": avg_ttft,
-            "total_tokens": total_tokens,
+            "total_tokens": summary["total_input_tokens"] + summary["total_output_tokens"],
             "elapsed_s": elapsed_s,
+            "vending_net_worth_usd": vending_net_worth,
+            "vending_roi_pct": vending_roi,
             "eval_tasks_detail": tasks_detail,
         }
     )
@@ -457,6 +570,70 @@ def infer_quant_name(filename: str) -> str:
     return parts[-1] if parts else clean
 
 
+def infer_quantizer(hf_repo: str, gguf_file: str = "") -> str:
+    repo = (hf_repo or "").strip()
+    if "/" in repo:
+        org = repo.split("/", 1)[0].strip()
+        if org and org.lower() not in ("local", "unknown", "community"):
+            return org
+    fname = (gguf_file or "").lower()
+    for known in ("unsloth", "bartowski", "mradermacher", "ggml-org", "qwen", "nanbeige", "google"):
+        if known in fname:
+            return known if known not in ("qwen", "nanbeige", "google") else known.capitalize()
+    return "upstream"
+
+
+def detect_local_hardware_profile(gpu_label: str = "") -> dict[str, Any]:
+    ram_gb = 32.0
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                kb = int(line.split()[1])
+                ram_gb = round(kb / (1024 * 1024), 1)
+                break
+    except Exception:
+        pass
+
+    cpu_model = platform.processor() or "Unknown CPU"
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.lower().startswith("model name"):
+                cpu_model = line.split(":", 1)[1].strip()
+                break
+    except Exception:
+        pass
+
+    upper = gpu_label.upper()
+    vram_gb, bw, cu, env_id, backend = 16.0, 89.6, 0.0, "local_linux", "Vulkan/OpenCL"
+    if "T4" in upper:
+        vram_gb, bw, cu, env_id, backend = 16.0, 320.0, 1.9, "colab_t4", "CUDA"
+    elif "L4" in upper:
+        vram_gb, bw, cu, env_id, backend = 24.0, 300.0, 4.8, "colab_l4", "CUDA"
+    elif "H100" in upper:
+        vram_gb, bw, cu, env_id, backend = 80.0, 3350.0, 18.5, "colab_h100", "CUDA"
+    elif "A100" in upper:
+        vram_gb, bw, cu, env_id, backend = (80.0 if "80" in upper else 40.0), (1935.0 if "80" in upper else 1555.0), 12.0, "colab_a100", "CUDA"
+    elif "RX 6600" in upper:
+        vram_gb, bw, cu, env_id, backend = 8.0, 224.0, 0.0, "local_linux_amd", "Vulkan/ROCm"
+    elif "4090" in upper:
+        vram_gb, bw, cu, env_id, backend = 24.0, 1008.0, 0.0, "local_rtx4090", "CUDA"
+    elif "3090" in upper:
+        vram_gb, bw, cu, env_id, backend = 24.0, 936.0, 0.0, "local_rtx3090", "CUDA"
+    elif "3060" in upper:
+        vram_gb, bw, cu, env_id, backend = 12.0, 360.0, 0.0, "local_rtx3060", "CUDA"
+
+    return {
+        "environment": env_id,
+        "gpu_name": gpu_label or "Local GPU",
+        "gpu_vram_gb": vram_gb,
+        "system_ram_gb": ram_gb,
+        "memory_bandwidth_gbps": bw,
+        "backend": backend,
+        "cpu_model": cpu_model,
+        "colab_cu_per_hour": cu,
+    }
+
+
 def build_portal_payload(
     *,
     model_name: str,
@@ -466,9 +643,14 @@ def build_portal_payload(
     vals_summary: dict[str, Any],
     gpu_measured: str,
     hf_repo: str = "",
+    quantizer: str = "",
+    release_date: str = "",
+    hardware_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble an AI-Portal ModelBenchmarkRecord payload from a local ai-cli Vals run."""
     quant_name = infer_quant_name(gguf_file)
+    resolved_repo = hf_repo or str(preset.get("MODEL_REPO", "") or f"local/{slugify(model_name)}-GGUF")
+    resolved_quantizer = quantizer or infer_quantizer(resolved_repo, gguf_file)
     base_name = re.sub(r"-(Q\d|IQ\d|UD-|F16|BF16).*$", "", re.sub(r"\.gguf$", "", gguf_file, flags=re.I), flags=re.I)
     slug = slugify(base_name or model_name)
     size_gb = round(max(0.2, file_size_bytes / (1024 ** 3)), 2)
@@ -483,16 +665,18 @@ def build_portal_payload(
     ctx_size = int(preset.get("AI_CTX_SIZE", 8192) or 8192)
     cache_k = str(preset.get("AI_CACHE_TYPE_K", "q4_0") or "q4_0")
     cache_v = str(preset.get("AI_CACHE_TYPE_V", "q4_0") or "q4_0")
+    hw = hardware_profile or detect_local_hardware_profile(gpu_measured)
+    hw["run_duration_s"] = float(vals_summary.get("elapsed_s", 0.0) or 0.0)
 
     return {
         "slug": slug,
         "name": base_name or model_name,
         "creator": "Local / Community",
         "hf_base_repo": str(preset.get("MODEL_REPO", "") or f"local/{slug}"),
-        "hf_gguf_repo": hf_repo or str(preset.get("MODEL_REPO", "") or f"local/{slug}-GGUF"),
+        "hf_gguf_repo": resolved_repo,
         "measurement_source": "local_verified",
-        "description": f"Benchmark Vals Multi-Dominio ejecutado localmente vía ai-cli en {gpu_measured}.",
-        "tags": ["local-verified", "ai-cli", "vals-index"],
+        "description": f"Benchmark Vals Multi-Dominio + Simulación Capital ejecutado localmente vía ai-cli en {gpu_measured}.",
+        "tags": ["local-verified", "ai-cli", "vals-index", f"quantizer-{resolved_quantizer.lower()}"],
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         "architecture": {
             "params_b": params_b,
@@ -505,12 +689,14 @@ def build_portal_payload(
             "license": "open-weights",
             "family": slug.split("-")[0].title(),
             "supports_thinking": str(preset.get("AI_REASONING", "off")).lower() == "on",
+            "release_date": release_date or str(preset.get("MODEL_RELEASE_DATE", "")),
         },
         "quants": [
             {
                 "quant_name": quant_name,
+                "quantizer": resolved_quantizer,
                 "gguf_file": gguf_file,
-                "hf_repo": hf_repo or str(preset.get("MODEL_REPO", "") or f"local/{slug}-GGUF"),
+                "hf_repo": resolved_repo,
                 "bpw": bpw,
                 "file_size_gb": size_gb,
                 "is_reference": False,
@@ -531,6 +717,14 @@ def build_portal_payload(
                 "domain_scores": vals_summary.get("domain_scores", {}),
                 "intelligence_index": vals_summary.get("intelligence_index"),
                 "overall_score": vals_summary.get("overall_score"),
+                "total_input_tokens": int(vals_summary.get("total_input_tokens", 0) or 0),
+                "total_output_tokens": int(vals_summary.get("total_output_tokens", 0) or 0),
+                "total_reasoning_tokens": int(vals_summary.get("total_reasoning_tokens", 0) or 0),
+                "simulated_cost_usd_1_5": float(vals_summary.get("simulated_cost_usd_1_5", 0.0) or 0.0),
+                "total_eval_duration_s": float(vals_summary.get("elapsed_s", 0.0) or 0.0),
+                "vending_net_worth_usd": vals_summary.get("vending_net_worth_usd"),
+                "vending_roi_pct": vals_summary.get("vending_roi_pct"),
+                "hardware_profile": hw,
                 "eval_tasks_detail": vals_summary.get("eval_tasks_detail", []),
                 "gpu_measured": gpu_measured,
                 "llama_cpp_build": "ai-cli-local",
@@ -551,7 +745,7 @@ def build_portal_payload(
                     "top_k": int(preset.get("AI_TOP_K", 20) or 20),
                     "min_p": float(preset.get("AI_MIN_P", 0.0) or 0.0),
                 },
-                "notes": "Submitted from ai-cli Vals Multi-Domain Index harness",
+                "notes": f"Quantizer: {resolved_quantizer} | Bandwidth: {hw['memory_bandwidth_gbps']} GB/s",
             }
         ],
     }

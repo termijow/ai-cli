@@ -61,7 +61,10 @@ from snake_verifier import evaluate_snake_html
 from vals_evaluator import (
     DEFAULT_PORTAL_URL,
     DOMAIN_LABELS,
+    StreamingValsConsole,
     build_portal_payload,
+    detect_local_hardware_profile,
+    infer_quantizer,
     push_vals_to_portal,
     run_vals_suite_live,
 )
@@ -2350,20 +2353,20 @@ def print_and_save_vals_leaderboard(results: list[dict]) -> None:
         reverse=True,
     )
 
-    print(f"\n{c_blue('╔════════════════════════════════════════════════════════════════════════════════════════════════════════╗')}")
-    print(f"{c_blue('║')} {c_yellow('📊 VALS LOCAL INDEX & PUNTAJE GENERAL (ARTIFICIAL ANALYSIS PARA MODELOS LOCALES)')}                  {c_blue('║')}")
-    print(f"{c_blue('╠════════════════════════════════════════════════════════════════════════════════════════════════════════╣')}")
+    print(f"\n{c_blue('╔══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗')}")
+    print(f"{c_blue('║')} {c_yellow('📊 VALS LOCAL INDEX & PUNTAJE GENERAL (ARTIFICIAL ANALYSIS + VENDING CAPITAL SIM <= 32GB)')}                                     {c_blue('║')}")
+    print(f"{c_blue('╠══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╣')}")
     print(
-        f"{'#':<3} | {'Modelo':<28} | {'General':<8} | {'Vals':<6} | {'Cód':<5} | {'Mat':<5} | "
-        f"{'Raz':<5} | {'Red':<5} | {'Con':<5} | {'JSON':<5} | {'tok/s':<8}"
+        f"{'#':<3} | {'Modelo':<24} | {'General':<7} | {'Vals':<5} | {'Cód':<4} | {'Mat':<4} | "
+        f"{'Raz':<4} | {'Red':<4} | {'Con':<4} | {'JSON':<4} | {'Cap($)':<7} | {'In/Out Tok':<12} | {'$1/$5':<7} | {'tok/s':<7}"
     )
-    print("-" * 106)
+    print("-" * 130)
 
     md_lines = [
         "# 📊 Vals Local Index & Puntaje General (ai-cli)",
         "",
-        "| # | Modelo | Puntaje General | Vals Index | Código | Mate | Razon. | Redacción | Conoc. | JSON | Velocidad | GPU |",
-        "|:---:|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---|",
+        "| # | Modelo | Cuantizador | Puntaje General | Vals Index | Capital ($500→$) | In/Out Tokens | Costo Sim ($1/$5) | Velocidad | Hardware |",
+        "|:---:|:---|:---|---:|---:|---:|---:|---:|---:|:---|",
     ]
     for idx, r in enumerate(all_runs, 1):
         ds = r.get("domain_scores", {})
@@ -2371,27 +2374,37 @@ def print_and_save_vals_leaderboard(results: list[dict]) -> None:
         overall = float(r.get("overall_score", 0.0))
         intel = float(r.get("intelligence_index", 0.0))
         tps = float(r.get("avg_tps", 0.0))
+        in_t = int(r.get("total_input_tokens", 0) or 0)
+        out_t = int(r.get("total_output_tokens", 0) or 0)
+        cost = float(r.get("simulated_cost_usd_1_5", 0.0) or 0.0)
+        nw = r.get("vending_net_worth_usd")
+        nw_str = f"${nw:.0f}" if nw is not None else "N/A"
+        tok_str = f"{in_t//1000}k/{out_t//1000}k" if (in_t + out_t) >= 2000 else f"{in_t}/{out_t}"
+        qzr = str(r.get("quantizer", "upstream"))
         print(
-            f"{idx:<3} | {name[:28]:<28} | {c_yellow(f'{overall:>6.1f}')}   | {intel:>5.1f} | "
-            f"{ds.get('code', 0):>4.0f}% | {ds.get('math', 0):>4.0f}% | {ds.get('reasoning', 0):>4.0f}% | "
-            f"{ds.get('writing', 0):>4.0f}% | {ds.get('knowledge', 0):>4.0f}% | {ds.get('agentic', 0):>4.0f}% | "
-            f"{c_green(f'{tps:>5.1f}t/s')}"
+            f"{idx:<3} | {name[:24]:<24} | {c_yellow(f'{overall:>6.1f}')}  | {intel:>5.1f} | "
+            f"{ds.get('code', 0):>3.0f}% | {ds.get('math', 0):>3.0f}% | {ds.get('reasoning', 0):>3.0f}% | "
+            f"{ds.get('writing', 0):>3.0f}% | {ds.get('knowledge', 0):>3.0f}% | {ds.get('agentic', 0):>3.0f}% | "
+            f"{nw_str:>7} | {tok_str:<12} | ${cost:<6.3f} | {c_green(f'{tps:>5.1f}')}"
         )
         md_lines.append(
-            f"| {idx} | **{name}** | **{overall:.1f}** | {intel:.1f} | "
-            f"{ds.get('code', 0):.0f}% | {ds.get('math', 0):.0f}% | {ds.get('reasoning', 0):.0f}% | "
-            f"{ds.get('writing', 0):.0f}% | {ds.get('knowledge', 0):.0f}% | {ds.get('agentic', 0):.0f}% | "
-            f"{tps:.1f} tok/s | {r.get('gpu_measured', 'local')} |"
+            f"| {idx} | **{name}** | `{qzr}` | **{overall:.1f}** | {intel:.1f} | {nw_str} | "
+            f"{in_t:,} / {out_t:,} | ${cost:.5f} | {tps:.1f} tok/s | {r.get('gpu_measured', 'local')} |"
         )
-    print(c_blue("╚════════════════════════════════════════════════════════════════════════════════════════════════════════╝\n"))
+    print(c_blue("╚══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╝\n"))
 
     lb_file = VALS_RESULTS_DIR / "VALS_LEADERBOARD.md"
     lb_file.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     print(c_green(f"📊 Leaderboard Vals guardado en: {lb_file}"))
 
 
-def run_vals_benchmark(model_path: Path, push_portal_url: str = "", portal_key: str = "") -> dict:
-    """Run the 24-task multi-domain Vals suite against model_path via llama-server."""
+def run_vals_benchmark(
+    model_path: Path,
+    push_portal_url: str = "",
+    portal_key: str = "",
+    stream_tokens: bool = True,
+) -> dict:
+    """Run 24-task Vals suite + Vending Capital Simulation with live token streaming."""
     if not VALS_SUITE_FILE.exists():
         print(c_red(f"❌ No existe {VALS_SUITE_FILE}"))
         return {"model": model_path.name, "score": 0, "time_s": 0.0, "tokens": 0, "speed": 0.0}
@@ -2409,20 +2422,34 @@ def run_vals_benchmark(model_path: Path, push_portal_url: str = "", portal_key: 
     size_bytes = get_split_group_size_bytes(model_path)
     est_vram_8k_mib = (size_bytes / (1024 * 1024)) * 1.05 + 750.0
     gpu_label = _detect_local_gpu_label()
+    hw_profile = detect_local_hardware_profile(gpu_label)
+    repo_str = str(preset.get("MODEL_REPO", "") or "")
+    quantizer = infer_quantizer(repo_str, model_path.name)
+    fits_32_str = c_green("✓ Cabe en <=32GB") if (est_vram_8k_mib / 1024.0) <= 32.0 else c_red("✗ Excede 32GB")
 
-    print(c_cyan(f"\n📊 Ejecutando Vals Multi-Domain Index ({len(tasks)} tareas) en {c_bold(model_path.name)} [{gpu_label}]..."))
+    print(c_blue("\n╔══════════════════════════════════════════════════════════════════════════════════╗"))
+    print(c_blue("║") + c_yellow(" ⚔️  VALS MULTI-DOMAIN BENCHMARK + SIMULADOR CAPITAL ($500 USD) — LIVE TUI       ") + c_blue("║"))
+    print(c_blue("╠══════════════════════════════════════════════════════════════════════════════════╣"))
+    print(f"  📦 Modelo:      {c_bold(model_path.name)} ({size_bytes / (1024**3):.2f} GB) · Cuantizador: {c_cyan(quantizer)}")
+    print(f"  🖥️  Hardware:    {gpu_label} ({hw_profile['memory_bandwidth_gbps']} GB/s · RAM {hw_profile['system_ram_gb']} GB) · {fits_32_str}")
+    print(f"  💲 Economía:    Simulación API $1.00 / 1M Input · $5.00 / 1M Output + 25 pruebas")
+    print(c_blue("╚══════════════════════════════════════════════════════════════════════════════════╝"))
 
-    def _on_progress(idx: int, total: int, tid: str, passed: bool, tps: float, err: str = "") -> None:
-        badge = c_green("PASS") if passed else c_red("FAIL")
-        spd = f" ({tps:.1f} tok/s)" if tps > 0 else (f" [{c_yellow(err)}]" if err else "")
-        print(f"  [{idx:02d}/{total:02d}] {tid:<30} -> {badge}{spd}")
+    tui = StreamingValsConsole(
+        model_label=model_path.name,
+        hardware_label=gpu_label,
+        total_tasks=len(tasks) + 1,
+        stream_tokens=stream_tokens,
+    )
 
     try:
         vals_res = run_vals_suite_live(
             "http://127.0.0.1:1234",
             tasks,
             vram_total_8k_mib=est_vram_8k_mib,
-            progress_cb=_on_progress,
+            include_vending_sim=True,
+            stream_tokens=stream_tokens,
+            console=tui,
         )
     except KeyboardInterrupt:
         print(c_yellow("\n⚠️ Evaluación Vals interrumpida por el usuario."))
@@ -2434,12 +2461,17 @@ def run_vals_benchmark(model_path: Path, push_portal_url: str = "", portal_key: 
     stem = split_base_stem(model_path.name)
     out_dir = VALS_RESULTS_DIR / stem
     out_dir.mkdir(parents=True, exist_ok=True)
+    hw_profile["run_duration_s"] = vals_res["elapsed_s"]
 
     summary_record = {
         "model": model_path.name,
         "stem": stem,
+        "quantizer": quantizer,
+        "hf_repo": repo_str,
         "mode": "vals",
         "gpu_measured": gpu_label,
+        "hardware_profile": hw_profile,
+        "fits_32gb_envelope": (est_vram_8k_mib / 1024.0) <= 32.0,
         "overall_score": vals_res["overall_score"],
         "intelligence_index": vals_res["intelligence_index"],
         "score": vals_res["overall_score"],
@@ -2451,6 +2483,12 @@ def run_vals_benchmark(model_path: Path, push_portal_url: str = "", portal_key: 
         "speed": vals_res["avg_tps"],
         "pp512_tps": vals_res["pp512_tps"],
         "ttft_ms": vals_res["ttft_ms"],
+        "total_input_tokens": vals_res["total_input_tokens"],
+        "total_output_tokens": vals_res["total_output_tokens"],
+        "total_reasoning_tokens": vals_res["total_reasoning_tokens"],
+        "simulated_cost_usd_1_5": vals_res["simulated_cost_usd_1_5"],
+        "vending_net_worth_usd": vals_res.get("vending_net_worth_usd"),
+        "vending_roi_pct": vals_res.get("vending_roi_pct"),
         "total_tokens": vals_res["total_tokens"],
         "tokens": vals_res["total_tokens"],
         "time_s": vals_res["elapsed_s"],
@@ -2462,12 +2500,24 @@ def run_vals_benchmark(model_path: Path, push_portal_url: str = "", portal_key: 
     stats_file = out_dir / "stats.json"
     stats_file.write_text(json.dumps(summary_record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    print(f"\n  {c_bold('Resultados por Área:')}")
+    print(f"\n  {c_bold('Resultados por Área (7 Dominios):')}")
     for dom_k, dom_label in DOMAIN_LABELS.items():
         sc = vals_res["domain_scores"].get(dom_k, 0.0)
-        print(f"    • {dom_label:<22}: {c_yellow(f'{sc:5.1f}%')}")
+        print(f"    • {dom_label:<25}: {c_yellow(f'{sc:5.1f}%')}")
+    if vals_res.get("vending_net_worth_usd") is not None:
+        print(
+            f"    • {c_cyan('Patrimonio Vending Sim'):<25}: ${vals_res['vending_net_worth_usd']:.2f} "
+            f"(ROI {vals_res.get('vending_roi_pct', 0.0):+.1f}% desde $500.00)"
+        )
+    cost_disp = f"${vals_res['simulated_cost_usd_1_5']:.5f}"
     print(
-        f"\n  🏆 {c_bold('Vals Intelligence Index')}: {c_cyan(str(vals_res['intelligence_index']) + '/100')} | "
+        f"\n  🔢 {c_bold('Tokens')}: {vals_res['total_input_tokens']:,} in · {vals_res['total_output_tokens']:,} out "
+        f"(💭 {vals_res['total_reasoning_tokens']:,} thinking) │ "
+        f"💲 {c_bold('Costo Simulado ($1/$5)')}: {c_green(cost_disp)} │ "
+        f"⏱ {vals_res['elapsed_s']:.1f}s (TTFT med {vals_res['ttft_ms']:.0f}ms)"
+    )
+    print(
+        f"  🏆 {c_bold('Vals Intelligence Index')}: {c_cyan(str(vals_res['intelligence_index']) + '/100')} | "
         f"{c_bold('Puntaje General')}: {c_green(str(vals_res['overall_score']) + '/100')} | "
         f"{c_bold('Velocidad Media')}: {vals_res['avg_tps']:.1f} tok/s"
     )
@@ -2480,6 +2530,9 @@ def run_vals_benchmark(model_path: Path, push_portal_url: str = "", portal_key: 
             preset=preset,
             vals_summary=vals_res,
             gpu_measured=gpu_label,
+            hf_repo=repo_str,
+            quantizer=quantizer,
+            hardware_profile=hw_profile,
         )
         try:
             print(c_cyan(f"\n🌐 Enviando resultados a {push_portal_url.rstrip('/')}/api/benchmarks/submit ..."))
@@ -2551,6 +2604,7 @@ def main():
     parser.add_argument("--mode", type=str, choices=["1", "2", "3", "4", "pi", "loop", "single", "vals"], default=None, help="Modo: 1/pi=Agente Pi, 2/loop=Loop TDD, 3/single=Single-Shot, 4/vals=Vals Multi-Domain Index")
     parser.add_argument("--push-portal", nargs="?", const=DEFAULT_PORTAL_URL, default="", help=f"Publicar métricas Vals al servidor AI-Portal (default: {DEFAULT_PORTAL_URL})")
     parser.add_argument("--repush-vals", action="store_true", help="Re-enviar último stats.json guardado de benchmarks/vals_results/ sin re-ejecutar prompts")
+    parser.add_argument("--no-stream", action="store_true", help="Ocultar el streaming token-a-token en vivo en modo Vals")
     parser.add_argument("--portal-key", type=str, default=os.environ.get("AI_PORTAL_INGEST_KEY", ""), help="API key opcional para --push-portal")
     parser.add_argument("--track", type=str, choices=["v2", "v1"], default="v2", help="Track de Arena (v2=Real Agent + Chrome CDP [default], v1=legacy)")
     parser.add_argument("--max-tokens", type=int, default=MAX_TEST_TOKEN_BUDGET, help="Presupuesto máximo de tokens por sesión (0 = ilimitado estilo TUI [default])")
@@ -2732,7 +2786,12 @@ def main():
     results = []
     for m in selected_models:
         if runner_kind == "vals":
-            res = run_vals_benchmark(m, push_portal_url=args.push_portal, portal_key=args.portal_key)
+            res = run_vals_benchmark(
+                m,
+                push_portal_url=args.push_portal,
+                portal_key=args.portal_key,
+                stream_tokens=not args.no_stream,
+            )
         elif runner_kind == "pi":
             res = run_pi_agent_benchmark(m, max_session_tokens=args.max_tokens)
         elif runner_kind == "single":
