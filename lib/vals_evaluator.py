@@ -59,23 +59,31 @@ DOMAIN_LABELS: dict[str, str] = {
 KNOWN_BPW: dict[str, float] = {
     "BF16": 16.0,
     "F16": 16.0,
+    "UD-Q8_K_XL": 8.65,
     "Q8_0": 8.5,
+    "UD-Q6_K_XL": 6.60,
     "Q6_K": 6.56,
     "Q5_K_M": 5.68,
     "Q5_K_S": 5.54,
+    "UD-Q4_K_XL": 4.95,
+    "UD-Q4_K_M": 4.85,
     "Q4_K_M": 4.85,
     "Q4_K_S": 4.58,
     "Q4_0": 4.5,
     "IQ4_NL": 4.5,
     "IQ4_XS": 4.25,
-    "UD-Q4_K_XL": 4.95,
     "Q3_K_M": 3.89,
+    "UD-Q3_K_XL": 3.55,
     "IQ3_M": 3.66,
     "IQ3_XS": 3.3,
+    "UD-IQ3_S": 3.15,
     "Q2_K": 3.05,
-    "IQ2_XXS": 2.06,
+    "UD-Q2_K_XL": 2.35,
     "UD-IQ2_XXS": 2.15,
+    "IQ2_XXS": 2.06,
     "UD-IQ1_M": 1.75,
+    "PTQ1_0": 1.75,
+    "UD-IQ1_S": 1.56,
 }
 
 
@@ -173,6 +181,15 @@ def _grade_ifeval_constraints(task: dict[str, Any], raw_post_think: str) -> bool
     if "exact_paragraphs" in task:
         paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
         if len(paragraphs) != int(task["exact_paragraphs"]):
+            return False
+
+    if "exact_sentences" in task:
+        sentences = [s.strip() for s in re.split(r"[.!?]+(?!\d)(?:\s+|$)", text) if s.strip()]
+        if len(sentences) != int(task["exact_sentences"]):
+            return False
+
+    if task.get("ends_with"):
+        if not text.endswith(str(task["ends_with"])):
             return False
 
     text_lower = text.lower()
@@ -343,7 +360,12 @@ def _evaluate_binary_task(task: dict[str, Any], response_text: str) -> bool:
     if check_type == "python_exec":
         fn_name = task["function_name"]
         assertions = task.get("assertions", [])
-        script = f"{cleaned}\n" + "\n".join(f"assert {a}" for a in assertions)
+        prelude = (
+            "from __future__ import annotations\n"
+            "from typing import Any, Optional, List, Dict, Tuple, Set\n"
+            "import math, heapq, bisect, collections\n"
+        )
+        script = f"{prelude}{cleaned}\n" + "\n".join(f"assert {a}" for a in assertions)
         try:
             proc = subprocess.run(
                 [sys.executable, "-I", "-c", script],
@@ -442,7 +464,7 @@ def compute_vals_summary(
     vram_gb = max(0.0, vram_total_8k_mib / 1024.0)
     vram_score = max(15.0, min(100.0, 100.0 * math.exp(-0.08 * max(0.0, vram_gb - 3.0))))
     overall_score = round(
-        max(0.0, min(100.0, 0.55 * intelligence_index + 0.20 * quality_score + 0.15 * speed_score + 0.10 * vram_score)),
+        max(0.0, min(100.0, 0.72 * intelligence_index + 0.13 * quality_score + 0.10 * speed_score + 0.05 * vram_score)),
         1,
     )
     if total_cost == 0.0 and (total_in > 0 or total_out > 0):
