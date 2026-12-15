@@ -2412,9 +2412,9 @@ def run_vals_benchmark(model_path: Path, push_portal_url: str = "", portal_key: 
 
     print(c_cyan(f"\n📊 Ejecutando Vals Multi-Domain Index ({len(tasks)} tareas) en {c_bold(model_path.name)} [{gpu_label}]..."))
 
-    def _on_progress(idx: int, total: int, tid: str, passed: bool, tps: float) -> None:
+    def _on_progress(idx: int, total: int, tid: str, passed: bool, tps: float, err: str = "") -> None:
         badge = c_green("PASS") if passed else c_red("FAIL")
-        spd = f" ({tps:.1f} tok/s)" if tps > 0 else ""
+        spd = f" ({tps:.1f} tok/s)" if tps > 0 else (f" [{c_yellow(err)}]" if err else "")
         print(f"  [{idx:02d}/{total:02d}] {tid:<30} -> {badge}{spd}")
 
     try:
@@ -2444,6 +2444,8 @@ def run_vals_benchmark(model_path: Path, push_portal_url: str = "", portal_key: 
         "intelligence_index": vals_res["intelligence_index"],
         "score": vals_res["overall_score"],
         "eval_pass_rate": vals_res["eval_pass_rate"],
+        "eval_json_valid_rate": vals_res["eval_json_valid_rate"],
+        "eval_code_pass_rate": vals_res["eval_code_pass_rate"],
         "domain_scores": vals_res["domain_scores"],
         "avg_tps": vals_res["avg_tps"],
         "speed": vals_res["avg_tps"],
@@ -2489,6 +2491,35 @@ def run_vals_benchmark(model_path: Path, push_portal_url: str = "", portal_key: 
     return summary_record
 
 
+def repush_saved_vals(model_path: Path, push_portal_url: str, portal_key: str = "") -> bool:
+    """Re-upload previously saved stats.json from benchmarks/vals_results/ to AI-Portal."""
+    stem = split_base_stem(model_path.name)
+    stats_file = VALS_RESULTS_DIR / stem / "stats.json"
+    if not stats_file.exists():
+        print(c_yellow(f"⚠️ No hay resultados Vals guardados para {model_path.name} ({stats_file})"))
+        return False
+    saved = json.loads(stats_file.read_text(encoding="utf-8"))
+    dom = saved.get("domain_scores") or {}
+    saved.setdefault("eval_json_valid_rate", round(float(dom.get("agentic", 0.0)) / 100.0, 4))
+    saved.setdefault("eval_code_pass_rate", round(float(dom.get("code", 0.0)) / 100.0, 4))
+    preset = load_preset_for_model(model_path.name)
+    size_bytes = get_split_group_size_bytes(model_path)
+    gpu_label = str(saved.get("gpu_measured") or _detect_local_gpu_label())
+    payload = build_portal_payload(
+        model_name=model_path.name,
+        gguf_file=model_path.name,
+        file_size_bytes=size_bytes,
+        preset=preset,
+        vals_summary=saved,
+        gpu_measured=gpu_label,
+    )
+    target_url = push_portal_url or DEFAULT_PORTAL_URL
+    print(c_cyan(f"🌐 Re-enviando resultados guardados de {model_path.name} a {target_url.rstrip('/')}/api/benchmarks/submit ..."))
+    resp = push_vals_to_portal(payload, portal_url=target_url, api_key=portal_key)
+    print(c_green(f"✅ Publicado en AI-Portal ({resp.get('action', 'ok')}): {resp.get('intelligence_url', target_url)}"))
+    return True
+
+
 def resolve_arena_mode_runner(mode_opt: str | None, track: str = "v2") -> str:
     """Resolve user/CLI mode selection into canonical runner: 'pi', 'loop', 'single', or 'vals'."""
     raw = (mode_opt or "").strip().lower()
@@ -2519,6 +2550,7 @@ def main():
     parser.add_argument("--suite", type=str, choices=["arena", "vals"], default="arena", help="Suite: arena (Snake CDP [default]) o vals (Multi-Dominio tipo Artificial Analysis)")
     parser.add_argument("--mode", type=str, choices=["1", "2", "3", "4", "pi", "loop", "single", "vals"], default=None, help="Modo: 1/pi=Agente Pi, 2/loop=Loop TDD, 3/single=Single-Shot, 4/vals=Vals Multi-Domain Index")
     parser.add_argument("--push-portal", nargs="?", const=DEFAULT_PORTAL_URL, default="", help=f"Publicar métricas Vals al servidor AI-Portal (default: {DEFAULT_PORTAL_URL})")
+    parser.add_argument("--repush-vals", action="store_true", help="Re-enviar último stats.json guardado de benchmarks/vals_results/ sin re-ejecutar prompts")
     parser.add_argument("--portal-key", type=str, default=os.environ.get("AI_PORTAL_INGEST_KEY", ""), help="API key opcional para --push-portal")
     parser.add_argument("--track", type=str, choices=["v2", "v1"], default="v2", help="Track de Arena (v2=Real Agent + Chrome CDP [default], v1=legacy)")
     parser.add_argument("--max-tokens", type=int, default=MAX_TEST_TOKEN_BUDGET, help="Presupuesto máximo de tokens por sesión (0 = ilimitado estilo TUI [default])")
@@ -2577,6 +2609,11 @@ def main():
         if not selected_models:
             print(c_red(f"❌ Modelo '{args.model}' no encontrado."))
             sys.exit(1)
+    elif args.repush_vals:
+        selected_models = [
+            m for m in ordered_model_list
+            if (VALS_RESULTS_DIR / split_base_stem(m.name) / "stats.json").exists()
+        ]
     else:
         print(c_blue("╭──────────────────────────────────────────────────────────────╮"))
         print(c_blue("│") + c_yellow(f" ⚔️  AI-CLI ARENA {ARENA_TRACK.upper()}: TORNEO DE MODELOS & BENCHMARK HARNESS   ") + c_blue("│"))
@@ -2680,6 +2717,14 @@ def main():
         if not mode_opt:
             mode_opt = default_m
 
+
+    if args.repush_vals:
+        if not selected_models:
+            print(c_yellow("⚠️ No hay resultados en benchmarks/vals_results/ para re-enviar."))
+            sys.exit(0)
+        for m in selected_models:
+            repush_saved_vals(m, args.push_portal or DEFAULT_PORTAL_URL, portal_key=args.portal_key)
+        sys.exit(0)
 
     if args.suite == "vals" and not mode_opt:
         mode_opt = "vals"

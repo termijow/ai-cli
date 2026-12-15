@@ -1,0 +1,174 @@
+{
+  "model": "Nanbeige4.3-3B-Q4_K_M.gguf",
+  "stem": "Nanbeige4.3-3B-Q4_K_M",
+  "mode": "vals",
+  "gpu_measured": "Intel Core Ultra iGPU (Vulkan/OpenCL)",
+  "overall_score": 64.0,
+  "intelligence_index": 63.8,
+  "score": 64.0,
+  "eval_pass_rate": 0.625,
+  "domain_scores": {
+    "agentic": 75.0,
+    "code": 75.0,
+    "math": 100.0,
+    "reasoning": 50.0,
+    "writing": 0.0,
+    "knowledge": 75.0
+  },
+  "avg_tps": 7.01,
+  "speed": 7.01,
+  "pp512_tps": 60.75,
+  "ttft_ms": 1304.8,
+  "total_tokens": 5784,
+  "tokens": 5784,
+  "time_s": 1631.02,
+  "passed_count": 15,
+  "total_count": 24,
+  "eval_tasks_detail": [
+    {
+      "id": "agentic-json-strict-1",
+      "category": "agentic",
+      "check_type": "json_schema",
+      "passed": false
+    },
+    {
+      "id": "agentic-tool-call-2",
+      "category": "agentic",
+      "check_type": "json_exact",
+      "passed": true
+    },
+    {
+      "id": "code-python-fib-3",
+      "category": "code",
+      "check_type": "python_exec",
+      "passed": true
+    },
+    {
+      "id": "code-python-merge-4",
+      "category": "code",
+      "check_type": "python_exec",
+      "passed": true
+    },
+    {
+      "id": "code-python-rpn-5",
+      "category": "code",
+      "check_type": "python_exec",
+      "passed": false
+    },
+    {
+      "id": "code-sqlite-exec-6",
+      "category": "code",
+      "check_type": "sqlite_exec",
+      "passed": true
+    },
+    {
+      "id": "math-vram-sum-7",
+      "category": "math",
+      "check_type": "numeric_match",
+      "passed": true
+    },
+    {
+      "id": "math-algebra-gpu-8",
+      "category": "math",
+      "check_type": "numeric_match",
+      "passed": true
+    },
+    {
+      "id": "math-probability-9",
+      "category": "math",
+      "check_type": "numeric_match",
+      "passed": true
+    },
+    {
+      "id": "math-combinatorics-10",
+      "category": "math",
+      "check_type": "numeric_match",
+      "passed": true
+    },
+    {
+      "id": "reasoning-truth-11",
+      "category": "reasoning",
+      "check_type": "choice_match",
+      "passed": false
+    },
+    {
+      "id": "reasoning-order-12",
+      "category": "reasoning",
+      "check_type": "choice_match",
+      "passed": true
+    },
+    {
+      "id": "reasoning-state-trace-13",
+      "category": "reasoning",
+      "check_type": "numeric_match",
+      "passed": false
+    },
+    {
+      "id": "reasoning-logic-14",
+      "category": "reasoning",
+      "check_type": "choice_match",
+      "passed": true
+    },
+    {
+      "id": "writing-ifeval-es-15",
+      "category": "writing",
+      "check_type": "ifeval_constraints",
+      "passed": false
+    },
+    {
+      "id": "writing-ifeval-en-16",
+      "category": "writing",
+      "check_type": "ifeval_constraints",
+      "passed": false
+    },
+    {
+      "id": "writing-faithful-extract-17",
+      "category": "writing",
+      "check_type": "ifeval_constraints",
+      "passed": false
+    },
+    {
+      "id": "writing-postmortem-es-18",
+      "category": "writing",
+      "check_type": "ifeval_constraints",
+      "passed": false
+    },
+    {
+      "id": "knowledge-gqa-kv-19",
+      "category": "knowledge",
+      "check_type": "numeric_match",
+      "passed": true
+    },
+    {
+      "id": "knowledge-systems-mmap-20",
+      "category": "knowledge",
+      "check_type": "choice_match",
+      "passed": true
+    },
+    {
+      "id": "knowledge-physics-21",
+      "category": "knowledge",
+      "check_type": "choice_match",
+      "passed": true
+    },
+    {
+      "id": "knowledge-networking-22",
+      "category": "knowledge",
+      "check_type": "choice_match",
+      "passed": false
+    },
+    {
+      "id": "agentic-extract-incident-23",
+      "category": "agentic",
+      "check_type": "json_schema",
+      "passed": true
+    },
+    {
+      "id": "agentic-multi-step-plan-24",
+      "category": "agentic",
+      "check_type": "json_list_schema",
+      "passed": true
+    }
+  ],
+  "measured_at": "2026-12-15T02:06:39Z"
+}

@@ -354,7 +354,9 @@ def run_vals_suite_live(
     tasks: list[dict[str, Any]],
     *,
     vram_total_8k_mib: float = 4096.0,
-    progress_cb: Callable[[int, int, str, bool, float], None] | None = None,
+    request_timeout: int = 300,
+    max_tokens: int = 3072,
+    progress_cb: Callable[[int, int, str, bool, float, str], None] | None = None,
 ) -> dict[str, Any]:
     """Run all Vals tasks against an active OpenAI-compatible local llama-server."""
     tasks_detail: list[dict[str, Any]] = []
@@ -370,7 +372,7 @@ def run_vals_suite_live(
                 "model": "localmodel",
                 "messages": [{"role": "user", "content": task["prompt"]}],
                 "temperature": 0.0,
-                "max_tokens": 1024,
+                "max_tokens": max_tokens,
             }
         ).encode("utf-8")
         req = urllib.request.Request(
@@ -381,9 +383,10 @@ def run_vals_suite_live(
         )
         ok = False
         pred_tps = 0.0
+        err_msg = ""
         t0 = time.time()
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.urlopen(req, timeout=request_timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             elapsed_req = max(0.01, time.time() - t0)
             msg = data["choices"][0]["message"]
@@ -405,19 +408,21 @@ def run_vals_suite_live(
                 prompt_tps_list.append(prompt_tps)
             if prompt_ms > 0:
                 ttfts.append(prompt_ms)
-        except Exception:
+        except Exception as exc:
             ok = False
+            err_msg = type(exc).__name__ if "timed out" not in str(exc).lower() else f"TIMEOUT({request_timeout}s)"
 
-        tasks_detail.append(
-            {
-                "id": str(task.get("id", f"task-{idx}")),
-                "category": str(task.get("category", "other")),
-                "check_type": str(task.get("check_type", "")),
-                "passed": ok,
-            }
-        )
+        detail_item: dict[str, Any] = {
+            "id": str(task.get("id", f"task-{idx}")),
+            "category": str(task.get("category", "other")),
+            "check_type": str(task.get("check_type", "")),
+            "passed": ok,
+        }
+        if err_msg:
+            detail_item["error"] = err_msg
+        tasks_detail.append(detail_item)
         if progress_cb:
-            progress_cb(idx, len(tasks), str(task.get("id", "")), ok, pred_tps)
+            progress_cb(idx, len(tasks), str(task.get("id", "")), ok, pred_tps, err_msg)
 
     elapsed_s = round(time.time() - started_at, 2)
     avg_tps = round(sum(speeds) / len(speeds), 2) if speeds else 0.0
