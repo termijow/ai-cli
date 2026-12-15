@@ -515,7 +515,7 @@ def _build_server_cmd(
         "--cache-type-v", str(cache_v),
         "--alias", "localmodel",
         "--reasoning", "on",
-        "--reasoning-budget", str(STANDARD_THINKING_BUDGET),
+        "--reasoning-budget", "-1" if os.environ.get("AI_ARENA_UNLIMITED_THINKING") == "1" else str(STANDARD_THINKING_BUDGET),
         "--reasoning-format", "deepseek",
         "--predict", str(STANDARD_MAX_TOKENS),
         "--timeout", "86400",
@@ -2472,7 +2472,11 @@ def run_vals_benchmark(
                     "skipped_existing": True,
                 }
 
-    ok, preset_or_err = start_server_for_model(model_path)
+    os.environ["AI_ARENA_UNLIMITED_THINKING"] = "1"
+    try:
+        ok, preset_or_err = start_server_for_model(model_path)
+    finally:
+        os.environ.pop("AI_ARENA_UNLIMITED_THINKING", None)
     if not ok:
         if preset_or_err == "CANCELLED_KEEP_EXISTING":
             return {"model": model_path.name, "score": 0, "time_s": 0.0, "tokens": 0, "speed": 0.0, "kept_existing_server": True}
@@ -2495,7 +2499,11 @@ def run_vals_benchmark(
     print(c_blue("╠══════════════════════════════════════════════════════════════════════════════════╣"))
     print(f"  📦 Modelo:      {c_bold(model_path.name)} ({size_bytes / (1024**3):.2f} GB) · Cuantizador: {c_cyan(quantizer)}")
     print(f"  🖥️  Hardware:    {gpu_label} ({hw_profile['memory_bandwidth_gbps']} GB/s · RAM {hw_profile['system_ram_gb']} GB) · {fits_32_str}")
-    print(f"  💲 Economía:    Simulación API $1.00 / 1M Input · $5.00 / 1M Output + 25 pruebas")
+    stem = split_base_stem(model_path.name)
+    out_dir = VALS_RESULTS_DIR / stem
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"  💲 Economía:    Simulación API $1.00 / 1M Input · $5.00 / 1M Output + {len(tasks) + 1} pruebas (incl. Snake HTML5 & Pensamiento libre)")
     print(c_blue("╚══════════════════════════════════════════════════════════════════════════════════╝"))
 
     tui = StreamingValsConsole(
@@ -2513,6 +2521,7 @@ def run_vals_benchmark(
             include_vending_sim=True,
             stream_tokens=stream_tokens,
             console=tui,
+            artifacts_dir=out_dir,
         )
     except KeyboardInterrupt:
         print(c_yellow("\n⚠️ Evaluación Vals interrumpida por el usuario."))
@@ -2521,9 +2530,6 @@ def run_vals_benchmark(
         if not reused_server:
             kill_server()
 
-    stem = split_base_stem(model_path.name)
-    out_dir = VALS_RESULTS_DIR / stem
-    out_dir.mkdir(parents=True, exist_ok=True)
     hw_profile["run_duration_s"] = vals_res["elapsed_s"]
 
     summary_record = {

@@ -19,12 +19,14 @@ import urllib.request
 from typing import Any, Callable
 
 try:
+    from .snake_verifier import evaluate_snake_html, extract_html_code
     from .vending_sim import (
         calc_cost_usd_1_5,
         run_vending_simulation,
         stream_chat_completion,
     )
 except ImportError:
+    from snake_verifier import evaluate_snake_html, extract_html_code
     from vending_sim import (
         calc_cost_usd_1_5,
         run_vending_simulation,
@@ -93,7 +95,7 @@ def _strip_think_tags(raw: str) -> str:
 
 def _strip_markdown_fences(raw: str) -> str:
     cleaned = _strip_think_tags(raw)
-    fence = re.search(r"```(?:json|python|sql)?\s*(.*?)```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    fence = re.search(r"```(?:json|python|sql|html|htm)?\s*(.*?)```", cleaned, flags=re.DOTALL | re.IGNORECASE)
     if fence:
         return fence.group(1).strip()
     return cleaned
@@ -186,8 +188,77 @@ def _grade_ifeval_constraints(task: dict[str, Any], raw_post_think: str) -> bool
     return True
 
 
+def evaluate_task_detailed(task: dict[str, Any], response_text: str) -> dict[str, Any]:
+    """Deterministically grade one Vals benchmark task response, returning score and diagnostics."""
+    check_type = task["check_type"]
+
+    if check_type == "snake_arena_html":
+        html_code = extract_html_code(response_text)
+        score, _details, passed_checks, failed_checks = evaluate_snake_html(html_code, use_browser=True)
+        thresh = float(task.get("pass_threshold", 60.0))
+        return {
+            "passed": score >= thresh,
+            "score": float(score),
+            "passed_checks": passed_checks,
+            "failed_checks": failed_checks,
+            "artifact_html": html_code,
+        }
+
+    if check_type == "python_suite_exec":
+        cleaned = _strip_markdown_fences(response_text)
+        class_name = str(task.get("class_name", "")).strip()
+        cases = list(task.get("assertion_cases", []))
+        if (class_name and f"class {class_name}" not in cleaned) or not cases:
+            return {
+                "passed": False,
+                "score": 0.0,
+                "passed_checks": [],
+                "failed_checks": [f"Missing class {class_name}"],
+            }
+        prelude = "from __future__ import annotations\nfrom typing import Any, Optional, List, Dict\n"
+        runner_lines = [
+            prelude + cleaned,
+            "import json as __json",
+            "__cases = " + repr(cases),
+            "__ok = []",
+            "__bad = []",
+            "for __idx, __c in enumerate(__cases, 1):",
+            "    try:",
+            "        exec(__c, dict(globals()))",
+            "        __ok.append(f'Case {__idx} PASS')",
+            "    except Exception as __exc:",
+            "        __bad.append(f'Case {__idx} FAIL: {type(__exc).__name__}: {__exc}')",
+            "print(__json.dumps({'ok': __ok, 'bad': __bad}))",
+        ]
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", "\n".join(runner_lines)],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                res_obj = json.loads(proc.stdout.strip().splitlines()[-1])
+                ok_c = list(res_obj.get("ok", []))
+                bad_c = list(res_obj.get("bad", []))
+                sc = round((len(ok_c) / len(cases)) * 100.0, 1)
+                thresh = float(task.get("pass_threshold", 75.0))
+                return {"passed": sc >= thresh, "score": sc, "passed_checks": ok_c, "failed_checks": bad_c}
+        except Exception as exc:
+            return {"passed": False, "score": 0.0, "passed_checks": [], "failed_checks": [str(exc)]}
+        return {"passed": False, "score": 0.0, "passed_checks": [], "failed_checks": ["Syntax or runtime error"]}
+
+    ok = _evaluate_binary_task(task, response_text)
+    return {"passed": ok, "score": 100.0 if ok else 0.0}
+
+
 def evaluate_single_task(task: dict[str, Any], response_text: str) -> bool:
     """Deterministically grade one Vals benchmark task response."""
+    return bool(evaluate_task_detailed(task, response_text).get("passed"))
+
+
+def _evaluate_binary_task(task: dict[str, Any], response_text: str) -> bool:
+    """Evaluate classic deterministic pass/fail tasks."""
     post_think = _strip_think_tags(response_text)
     cleaned = _strip_markdown_fences(response_text)
     check_type = task["check_type"]
@@ -305,7 +376,7 @@ def compute_vals_summary(
     commerce_score: float | None = None,
 ) -> dict[str, Any]:
     """Compute domain_scores, intelligence_index, token economics, and holistic overall_score."""
-    per_dom: dict[str, list[int]] = {}
+    per_dom: dict[str, list[float]] = {}
     json_tot = json_ok = code_tot = code_ok = 0
     total = len(tasks_detail)
     passed = 0
@@ -318,17 +389,16 @@ def compute_vals_summary(
     for item in tasks_detail:
         cat = str(item.get("category", "other"))
         ok = bool(item.get("passed"))
+        sc_val = float(item.get("score", 100.0 if ok else 0.0))
         total_in += int(item.get("input_tokens", 0) or 0)
         total_out += int(item.get("output_tokens", 0) or 0)
         total_reason += int(item.get("reasoning_tokens", 0) or 0)
         total_cost += float(item.get("cost_usd_1_5", 0.0) or 0.0)
         total_dur += float(item.get("latency_s", 0.0) or 0.0)
 
-        per_dom.setdefault(cat, [0, 0])
-        per_dom[cat][0] += 1
+        per_dom.setdefault(cat, []).append(sc_val)
         if ok:
             passed += 1
-            per_dom[cat][1] += 1
         if cat in ("json", "agentic"):
             json_tot += 1
             if ok:
@@ -339,8 +409,8 @@ def compute_vals_summary(
                 code_ok += 1
 
     domain_scores = {
-        cat: round((ok_cnt / tot_cnt) * 100.0, 1) if tot_cnt else 0.0
-        for cat, (tot_cnt, ok_cnt) in per_dom.items()
+        cat: round(sum(scores_list) / len(scores_list), 1) if scores_list else 0.0
+        for cat, scores_list in per_dom.items()
     }
     if commerce_score is not None:
         domain_scores["commerce"] = round(max(0.0, min(100.0, commerce_score)), 1)
@@ -435,6 +505,8 @@ class StreamingValsConsole:
         ok = bool(item.get("passed"))
         err = item.get("error", "")
         badge = "\033[1;32mPASS ✓\033[0m" if ok else ("\033[1;33m" + err + "\033[0m" if err else "\033[1;31mFAIL ✗\033[0m")
+        if item.get("check_type") in ("snake_arena_html", "python_suite_exec"):
+            badge += f" ({float(item.get('score', 0.0)):.0f}/100)"
         extra = ""
         if "final_net_worth_usd" in item:
             extra = f" │ \033[1;33mCapital Final: ${item['final_net_worth_usd']:.2f} (ROI {item['roi_pct']:+.1f}%, Score {item['score']})\033[0m"
@@ -445,6 +517,10 @@ class StreamingValsConsole:
             f"│ \033[1;32m${item.get('cost_usd_1_5', 0.0):.6f}\033[0m │ ⏱ {item.get('latency_s', 0.0):.2f}s "
             f"│ TTFT {item.get('ttft_ms', 0.0):.0f}ms │ \033[1;36m{item.get('gen_tps', 0.0):.1f} tok/s\033[0m{extra}"
         )
+        for pc in (item.get("passed_checks") or [])[:10]:
+            print(f"     \033[0;32m[OK]\033[0m   {pc}")
+        for fc in (item.get("failed_checks") or [])[:6]:
+            print(f"     \033[0;31m[FAIL]\033[0m {fc}")
 
 
 def run_vals_suite_live(
@@ -452,12 +528,13 @@ def run_vals_suite_live(
     tasks: list[dict[str, Any]],
     *,
     vram_total_8k_mib: float = 4096.0,
-    request_timeout: int = 300,
-    max_tokens: int = 4096,
+    request_timeout: int = 600,
+    max_tokens: int = 16384,
     include_vending_sim: bool = True,
     stream_tokens: bool = True,
     console: StreamingValsConsole | None = None,
     progress_cb: Callable[[int, int, str, bool, float, str], None] | None = None,
+    artifacts_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Vals tasks + Vending Capital Simulation with live token streaming."""
     total_steps = len(tasks) + (1 if include_vending_sim else 0)
@@ -482,7 +559,15 @@ def run_vals_suite_live(
             timeout_s=request_timeout,
             on_token=tui.on_token if stream_tokens else None,
         )
-        ok = False if res.error else evaluate_single_task(task, res.raw_combined)
+        if res.error:
+            eval_res: dict[str, Any] = {"passed": False, "score": 0.0}
+        else:
+            eval_res = evaluate_task_detailed(task, res.raw_combined)
+        ok = bool(eval_res["passed"])
+        task_score = float(eval_res.get("score", 100.0 if ok else 0.0))
+        if artifacts_dir and eval_res.get("artifact_html"):
+            artifacts_dir.mkdir(parents=True, exist_ok=True)
+            (artifacts_dir / f"{tid}.html").write_text(str(eval_res["artifact_html"]), encoding="utf-8")
         if res.gen_tps > 0 and not res.error:
             speeds.append(res.gen_tps)
         if res.prompt_tps > 0:
@@ -495,7 +580,7 @@ def run_vals_suite_live(
             "category": cat,
             "check_type": str(task.get("check_type", "")),
             "passed": ok,
-            "score": 100.0 if ok else 0.0,
+            "score": task_score,
             "input_tokens": res.input_tokens,
             "output_tokens": res.output_tokens,
             "reasoning_tokens": res.reasoning_tokens,
@@ -504,6 +589,10 @@ def run_vals_suite_live(
             "ttft_ms": res.ttft_ms,
             "gen_tps": res.gen_tps,
         }
+        if eval_res.get("passed_checks"):
+            detail_item["passed_checks"] = eval_res["passed_checks"]
+        if eval_res.get("failed_checks"):
+            detail_item["failed_checks"] = eval_res["failed_checks"]
         if res.error:
             detail_item["error"] = res.error
         tasks_detail.append(detail_item)
@@ -520,7 +609,7 @@ def run_vals_suite_live(
         v_res = run_vending_simulation(
             server_url,
             request_timeout=request_timeout,
-            max_tokens=4096,
+            max_tokens=max_tokens,
             on_token=tui.on_token if stream_tokens else None,
         )
         commerce_score = float(v_res["score"])

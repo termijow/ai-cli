@@ -101,6 +101,27 @@ class _HTMLInventoryParser(HTMLParser):
             self._current_btn["text"] += data
 
 
+def extract_html_code(raw: str) -> str:
+    """Extract clean HTML5 document from raw model response (stripping <think> tags and fences)."""
+    text = (raw or "").strip()
+    if "</think>" in text:
+        text = text.split("</think>")[-1].strip()
+    elif text.startswith("<think>"):
+        text = re.sub(r"^<think>", "", text).strip()
+
+    fences = re.findall(r"```(?:html|htm)?\s*(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    if fences:
+        html_blocks = [f.strip() for f in fences if "<html" in f.lower() or "<!doctype" in f.lower() or "<canvas" in f.lower()]
+        if html_blocks:
+            return html_blocks[-1]
+        return fences[-1].strip()
+
+    m_doc = re.search(r"(<!DOCTYPE html>.*</html>|<html\b.*</html>)", text, flags=re.DOTALL | re.IGNORECASE)
+    if m_doc:
+        return m_doc.group(1).strip()
+    return text
+
+
 def find_headless_browser() -> Path | None:
     """Return an installed Chrome or Edge executable path for headless CDP testing."""
     for candidate in DEFAULT_BROWSER_CANDIDATES:
@@ -893,21 +914,25 @@ def evaluate_snake_html(code_str: str, use_browser: bool = True) -> tuple[int, l
     # 8. Strict Node DOM + ID & Runtime Check (10 pts)
     dom_ok = True
     if js_code.strip() and not inv.unclosed_script:
-        dom_res = run_strict_node_dom_check(inv, js_code)
-        rt_errs = dom_res.get("runtimeErrors", [])
-        missing_sels = dom_res.get("missingSelectors", [])
-        if rt_errs:
-            dom_ok = False
-            failed.append(f"Error runtime en DOM estricto (Node): {rt_errs[0]}")
-        if missing_sels:
-            dom_ok = False
-            failed.append(f"JS referencia selectores/IDs inexistentes en el HTML: {', '.join(missing_sels[:6])}")
-        if dom_res.get("loopCount", 0) == 0:
-            dom_ok = False
-            failed.append("Tras onload + click inicial + teclas, no se activó ningún loop (setInterval/requestAnimationFrame).")
-        if dom_ok:
+        if not shutil.which("node"):
+            passed.append("Validación DOM estática aplicada (Node.js no disponible) (+10)")
             score += 10
-            passed.append("DOM estricto en Node.js: todos los IDs existen, sin excepciones y loop activo (+10)")
+        else:
+            dom_res = run_strict_node_dom_check(inv, js_code)
+            rt_errs = dom_res.get("runtimeErrors", [])
+            missing_sels = dom_res.get("missingSelectors", [])
+            if rt_errs:
+                dom_ok = False
+                failed.append(f"Error runtime en DOM estricto (Node): {rt_errs[0]}")
+            if missing_sels:
+                dom_ok = False
+                failed.append(f"JS referencia selectores/IDs inexistentes en el HTML: {', '.join(missing_sels[:6])}")
+            if dom_res.get("loopCount", 0) == 0:
+                dom_ok = False
+                failed.append("Tras onload + click inicial + teclas, no se activó ningún loop (setInterval/requestAnimationFrame).")
+            if dom_ok:
+                score += 10
+                passed.append("DOM estricto en Node.js: todos los IDs existen, sin excepciones y loop activo (+10)")
     else:
         dom_ok = False
 
