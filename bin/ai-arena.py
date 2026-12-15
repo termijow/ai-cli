@@ -63,9 +63,13 @@ from vals_evaluator import (
     DOMAIN_LABELS,
     StreamingValsConsole,
     build_portal_payload,
+    check_existing_benchmark_on_portal,
     detect_local_hardware_profile,
+    find_matching_quant_labels,
     infer_quantizer,
+    prompt_existing_benchmark,
     push_vals_to_portal,
+    resolve_model_identity,
     run_vals_suite_live,
 )
 
@@ -2403,11 +2407,70 @@ def run_vals_benchmark(
     push_portal_url: str = "",
     portal_key: str = "",
     stream_tokens: bool = True,
+    on_exists: str = "ask",
+    confirm_timeout: int = 15,
 ) -> dict:
     """Run 24-task Vals suite + Vending Capital Simulation with live token streaming."""
     if not VALS_SUITE_FILE.exists():
         print(c_red(f"❌ No existe {VALS_SUITE_FILE}"))
         return {"model": model_path.name, "score": 0, "time_s": 0.0, "tokens": 0, "speed": 0.0}
+
+    local_preset = load_preset_for_model(model_path.name)
+    repo_hint = str(local_preset.get("MODEL_REPO", "") or "")
+    slug, _, quant_name, quantizer = resolve_model_identity(model_path.name, model_path.name, hf_repo=repo_hint)
+
+    if on_exists != "overwrite":
+        existing_rec: dict | None = None
+        if push_portal_url:
+            existing_rec = check_existing_benchmark_on_portal(push_portal_url, slug)
+        if existing_rec is None:
+            local_stats_file = VALS_RESULTS_DIR / split_base_stem(model_path.name) / "stats.json"
+            if local_stats_file.exists():
+                try:
+                    st = json.loads(local_stats_file.read_text(encoding="utf-8"))
+                    existing_rec = {
+                        "slug": slug,
+                        "updated_at": st.get("timestamp", "local"),
+                        "measurement_source": "local_vals_stats",
+                        "quants": [
+                            {
+                                "quant_name": quant_name,
+                                "quantizer": quantizer,
+                                "gguf_file": model_path.name,
+                                "hf_repo": repo_hint,
+                            }
+                        ],
+                    }
+                except Exception:
+                    existing_rec = None
+        if existing_rec is not None:
+            matches = find_matching_quant_labels(existing_rec, quant_name, quantizer)
+            decision = prompt_existing_benchmark(
+                slug=slug,
+                existing=existing_rec,
+                matches=matches,
+                wait_seconds=confirm_timeout,
+                on_exists=on_exists,
+            )
+            if decision == "cancel":
+                return {
+                    "model": model_path.name,
+                    "score": 0,
+                    "time_s": 0.0,
+                    "tokens": 0,
+                    "speed": 0.0,
+                    "interrupted": True,
+                    "cancelled": True,
+                }
+            if decision == "skip":
+                return {
+                    "model": model_path.name,
+                    "score": 0,
+                    "time_s": 0.0,
+                    "tokens": 0,
+                    "speed": 0.0,
+                    "skipped_existing": True,
+                }
 
     ok, preset_or_err = start_server_for_model(model_path)
     if not ok:
@@ -2606,6 +2669,9 @@ def main():
     parser.add_argument("--repush-vals", action="store_true", help="Re-enviar último stats.json guardado de benchmarks/vals_results/ sin re-ejecutar prompts")
     parser.add_argument("--no-stream", action="store_true", help="Ocultar el streaming token-a-token en vivo en modo Vals")
     parser.add_argument("--portal-key", type=str, default=os.environ.get("AI_PORTAL_INGEST_KEY", ""), help="API key opcional para --push-portal")
+    parser.add_argument("--on-exists", choices=["ask", "skip", "overwrite"], default="ask", help="Si el benchmark ya existe en AI-Portal/local: ask (espera 15s), skip o overwrite")
+    parser.add_argument("--force", action="store_true", help="Atajo para --on-exists overwrite (repetir sin preguntar)")
+    parser.add_argument("--confirm-timeout", type=int, default=15, help="Segundos de espera para confirmar si repetir un benchmark existente (default: 15)")
     parser.add_argument("--track", type=str, choices=["v2", "v1"], default="v2", help="Track de Arena (v2=Real Agent + Chrome CDP [default], v1=legacy)")
     parser.add_argument("--max-tokens", type=int, default=MAX_TEST_TOKEN_BUDGET, help="Presupuesto máximo de tokens por sesión (0 = ilimitado estilo TUI [default])")
     parser.add_argument("--all", action="store_true", help="Correr todos los modelos instalados")
@@ -2783,6 +2849,7 @@ def main():
     if args.suite == "vals" and not mode_opt:
         mode_opt = "vals"
     runner_kind = resolve_arena_mode_runner(mode_opt, track=ARENA_TRACK)
+    on_exists_policy = "overwrite" if args.force else args.on_exists
     results = []
     for m in selected_models:
         if runner_kind == "vals":
@@ -2791,6 +2858,8 @@ def main():
                 push_portal_url=args.push_portal,
                 portal_key=args.portal_key,
                 stream_tokens=not args.no_stream,
+                on_exists=on_exists_policy,
+                confirm_timeout=args.confirm_timeout,
             )
         elif runner_kind == "pi":
             res = run_pi_agent_benchmark(m, max_session_tokens=args.max_tokens)
@@ -2799,14 +2868,15 @@ def main():
         else:
             res = run_loop_engineering_benchmark(m, max_session_tokens=args.max_tokens)
 
-        if res and not res.get("kept_existing_server"):
+        if res and not res.get("kept_existing_server") and not res.get("skipped_existing") and not res.get("cancelled"):
             results.append(res)
-        if isinstance(res, dict) and res.get("interrupted"):
+        if isinstance(res, dict) and (res.get("interrupted") or res.get("cancelled")):
             break
 
 
     if runner_kind == "vals":
-        print_and_save_vals_leaderboard(results)
+        if results:
+            print_and_save_vals_leaderboard(results)
     else:
         print_and_save_leaderboard(results)
 

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -634,6 +635,21 @@ def detect_local_hardware_profile(gpu_label: str = "") -> dict[str, Any]:
     }
 
 
+def resolve_model_identity(
+    model_name: str,
+    gguf_file: str,
+    hf_repo: str = "",
+    quantizer: str = "",
+) -> tuple[str, str, str, str]:
+    """Return canonical (slug, base_name, quant_name, quantizer) matching AI-Portal schema."""
+    quant_name = infer_quant_name(gguf_file)
+    resolved_repo = hf_repo or f"local/{slugify(model_name)}-GGUF"
+    resolved_quantizer = quantizer or infer_quantizer(resolved_repo, gguf_file)
+    base_name = re.sub(r"-(Q\d|IQ\d|UD-|F16|BF16).*$", "", re.sub(r"\.gguf$", "", gguf_file, flags=re.I), flags=re.I)
+    slug = slugify(base_name or model_name)
+    return slug, (base_name or model_name), quant_name, resolved_quantizer
+
+
 def build_portal_payload(
     *,
     model_name: str,
@@ -648,11 +664,10 @@ def build_portal_payload(
     hardware_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble an AI-Portal ModelBenchmarkRecord payload from a local ai-cli Vals run."""
-    quant_name = infer_quant_name(gguf_file)
     resolved_repo = hf_repo or str(preset.get("MODEL_REPO", "") or f"local/{slugify(model_name)}-GGUF")
-    resolved_quantizer = quantizer or infer_quantizer(resolved_repo, gguf_file)
-    base_name = re.sub(r"-(Q\d|IQ\d|UD-|F16|BF16).*$", "", re.sub(r"\.gguf$", "", gguf_file, flags=re.I), flags=re.I)
-    slug = slugify(base_name or model_name)
+    slug, base_name, quant_name, resolved_quantizer = resolve_model_identity(
+        model_name, gguf_file, hf_repo=resolved_repo, quantizer=quantizer
+    )
     size_gb = round(max(0.2, file_size_bytes / (1024 ** 3)), 2)
     bpw = KNOWN_BPW.get(quant_name, 4.85)
     params_match = re.search(r"(\d+(?:\.\d+)?)\s*[bB]", model_name)
@@ -670,7 +685,7 @@ def build_portal_payload(
 
     return {
         "slug": slug,
-        "name": base_name or model_name,
+        "name": base_name,
         "creator": "Local / Community",
         "hf_base_repo": str(preset.get("MODEL_REPO", "") or f"local/{slug}"),
         "hf_gguf_repo": resolved_repo,
@@ -767,3 +782,108 @@ def push_vals_to_portal(
     req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def check_existing_benchmark_on_portal(portal_url: str, slug: str, timeout: int = 6) -> dict[str, Any] | None:
+    """Query AI-Portal GET /api/benchmarks/<slug>; return record dict if exists, else None."""
+    if not portal_url or not slug:
+        return None
+    url = f"{portal_url.rstrip('/')}/api/benchmarks/{slug}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data if isinstance(data, dict) else None
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return None
+    except Exception:
+        return None
+    return None
+
+
+def find_matching_quant_labels(existing: dict[str, Any], quant_name: str, quantizer: str) -> list[str]:
+    """Return exact variant match labels already recorded on AI-Portal."""
+    matches: list[str] = []
+    target_key = (quant_name.lower(), quantizer.lower())
+    for eq in existing.get("quants", []) or []:
+        qn = str(eq.get("quant_name", ""))
+        qq = str(eq.get("quantizer") or infer_quantizer(str(eq.get("hf_repo", "")), str(eq.get("gguf_file", ""))))
+        if (qn.lower(), qq.lower()) == target_key:
+            matches.append(f"{qn} ({qq})")
+    return matches
+
+
+def prompt_existing_benchmark(
+    *,
+    slug: str,
+    existing: dict[str, Any],
+    matches: list[str],
+    wait_seconds: int = 15,
+    on_exists: str = "ask",
+    input_fn: Callable[[str], str] | None = None,
+) -> str:
+    """Wait up to wait_seconds to confirm re-running an existing benchmark.
+
+    Returns 'run', 'skip', or 'cancel'.
+    """
+    if on_exists == "overwrite":
+        return "run"
+    if on_exists == "skip":
+        print(f"[SKIP] '{slug}' ya existe en AI-Portal; saltando al siguiente modelo.")
+        return "skip"
+
+    existing_labels = [
+        f"{eq.get('quant_name')} ({eq.get('quantizer') or 'upstream'})"
+        for eq in (existing.get("quants") or [])
+    ]
+    print(f"\n⚠️  El benchmark para '{slug}' YA existe en AI-Portal:")
+    print(f"    Actualizado: {existing.get('updated_at', 'N/A')} | Fuente: {existing.get('measurement_source', 'N/A')}")
+    print(f"    Quants cargadas: {', '.join(existing_labels) or 'ninguna'}")
+    if matches:
+        print(f"    Coincidencias exactas: {', '.join(matches)}")
+    print(
+        f"⏳ Esperando {wait_seconds}s para confirmar si deseas repetirlo:\n"
+        f"   [s = repetir benchmark | n / Enter = saltar al próximo | c = cancelar proceso]"
+    )
+
+    if input_fn is not None:
+        raw = str(input_fn("Opción [s/n/c]: ")).strip().lower()
+    else:
+        class _PromptTimeout(Exception):
+            pass
+
+        def _alarm_handler(_signum: int, _frame: Any) -> None:
+            raise _PromptTimeout()
+
+        raw = ""
+        has_sigalrm = hasattr(signal, "SIGALRM") and sys.platform != "win32"
+        old_handler = None
+        try:
+            if has_sigalrm:
+                old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
+                signal.alarm(max(1, int(wait_seconds)))
+            raw = input(f"Confirmar en {wait_seconds}s [s/n/c] (auto-salta): ").strip().lower()
+            if has_sigalrm:
+                signal.alarm(0)
+        except _PromptTimeout:
+            print(f"\n⏱  Pasaron {wait_seconds}s sin confirmación — cancelando ejecución de '{slug}' y pasando al siguiente.")
+            return "skip"
+        except EOFError:
+            for sec in range(wait_seconds, 0, -5):
+                print(f"   Auto-saltando '{slug}' en {sec}s (usa --force para repetir sin preguntar)...")
+                time.sleep(min(5, sec))
+            return "skip"
+        finally:
+            if has_sigalrm and old_handler is not None:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, old_handler)
+
+    if raw in ("s", "si", "sí", "y", "yes", "r", "repeat"):
+        print(f"🔄 Confirmado: re-ejecutando benchmark de '{slug}'.")
+        return "run"
+    if raw in ("c", "cancel", "cancelar", "q", "quit", "exit"):
+        print("🛑 Proceso cancelado por el usuario.")
+        return "cancel"
+    print(f"⏭  Saltando '{slug}' y continuando con el siguiente modelo.")
+    return "skip"
