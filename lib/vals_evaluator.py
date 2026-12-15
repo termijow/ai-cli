@@ -453,7 +453,7 @@ def run_vals_suite_live(
     *,
     vram_total_8k_mib: float = 4096.0,
     request_timeout: int = 300,
-    max_tokens: int = 3072,
+    max_tokens: int = 4096,
     include_vending_sim: bool = True,
     stream_tokens: bool = True,
     console: StreamingValsConsole | None = None,
@@ -520,7 +520,7 @@ def run_vals_suite_live(
         v_res = run_vending_simulation(
             server_url,
             request_timeout=request_timeout,
-            max_tokens=2048,
+            max_tokens=4096,
             on_token=tui.on_token if stream_tokens else None,
         )
         commerce_score = float(v_res["score"])
