@@ -85,11 +85,11 @@ def slugify(text: str) -> str:
 
 
 def _strip_think_tags(raw: str) -> str:
-    text = raw.strip()
+    text = (raw or "").strip()
     if "</think>" in text:
-        text = text.split("</think>")[-1].strip()
-    elif text.startswith("<think>"):
-        text = re.sub(r"^<think>", "", text).strip()
+        return text.split("</think>")[-1].strip()
+    if "<think>" in text:
+        return text.split("<think>", 1)[0].strip()
     return text
 
 
@@ -194,6 +194,13 @@ def evaluate_task_detailed(task: dict[str, Any], response_text: str) -> dict[str
 
     if check_type == "snake_arena_html":
         html_code = extract_html_code(response_text)
+        if not html_code.strip():
+            return {
+                "passed": False,
+                "score": 0.0,
+                "passed_checks": [],
+                "failed_checks": ["No final HTML emitted (unclosed <think> or empty response)."],
+            }
         score, _details, passed_checks, failed_checks = evaluate_snake_html(html_code, use_browser=True)
         thresh = float(task.get("pass_threshold", 60.0))
         return {
@@ -559,8 +566,15 @@ def run_vals_suite_live(
             timeout_s=request_timeout,
             on_token=tui.on_token if stream_tokens else None,
         )
-        if res.error:
-            eval_res: dict[str, Any] = {"passed": False, "score": 0.0}
+        if res.unclosed_thinking:
+            eval_res: dict[str, Any] = {
+                "passed": False,
+                "score": 0.0,
+                "passed_checks": [],
+                "failed_checks": [f"Model exhausted {res.output_tokens} tokens inside <think> without emitting a final answer."],
+            }
+        elif res.error:
+            eval_res = {"passed": False, "score": 0.0}
         else:
             eval_res = evaluate_task_detailed(task, res.raw_combined)
         ok = bool(eval_res["passed"])
@@ -568,7 +582,7 @@ def run_vals_suite_live(
         if artifacts_dir and eval_res.get("artifact_html"):
             artifacts_dir.mkdir(parents=True, exist_ok=True)
             (artifacts_dir / f"{tid}.html").write_text(str(eval_res["artifact_html"]), encoding="utf-8")
-        if res.gen_tps > 0 and not res.error:
+        if res.gen_tps > 0 and (not res.error or res.unclosed_thinking):
             speeds.append(res.gen_tps)
         if res.prompt_tps > 0:
             prompt_tps_list.append(res.prompt_tps)
