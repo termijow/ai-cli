@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 try:
     from .snake_verifier import evaluate_snake_html, extract_html_code
+    from .tui import StickyBenchmarkHUD
     from .vending_sim import (
         calc_cost_usd_1_5,
         run_vending_simulation,
@@ -27,6 +28,7 @@ try:
     )
 except ImportError:
     from snake_verifier import evaluate_snake_html, extract_html_code
+    from tui import StickyBenchmarkHUD
     from vending_sim import (
         calc_cost_usd_1_5,
         run_vending_simulation,
@@ -489,7 +491,7 @@ def compute_vals_summary(
 
 
 class StreamingValsConsole:
-    """Live ANSI TUI console printing tokens, $1/$5 cost, TTFT, and per-task progress."""
+    """Live ANSI TUI console with pinned top HUD in TTY terminals + per-task token/cost breakdown."""
 
     def __init__(self, *, model_label: str = "", hardware_label: str = "", total_tasks: int = 25, stream_tokens: bool = True) -> None:
         self.model_label = model_label
@@ -501,55 +503,34 @@ class StreamingValsConsole:
         self.cum_out = 0
         self.cum_cost = 0.0
         self.started_at = time.time()
+        self._hud = StickyBenchmarkHUD(total_tasks=total_tasks, stream_tokens=stream_tokens, full_stdout_stream=True)
+        self._started = False
 
-    def on_task_start(self, idx: int, task_id: str, category: str) -> None:
-        self._in_reason = None
-        if self.stream_tokens:
-            elapsed = time.time() - self.started_at
-            print(
-                f"\n\033[1;34m┌─ [{idx:02d}/{self.total_tasks:02d}] {category.upper():<10} │ {task_id} "
-                f"│ Acum: In {self.cum_in:,} · Out {self.cum_out:,} · ${self.cum_cost:.5f} ($1/$5) · {elapsed:.0f}s ─┐\033[0m"
+    def _ensure_started(self) -> None:
+        if not self._started:
+            self._started = True
+            self._hud.start_model(
+                model_name=self.model_label or "Local Model",
+                quant_label="Vals Local",
+                gpu_label=self.hardware_label,
+                total_tasks=self.total_tasks,
             )
 
+    def on_task_start(self, idx: int, task_id: str, category: str) -> None:
+        self._ensure_started()
+        self._hud.on_task_start(idx, task_id, category)
+
     def on_token(self, tok: str, is_reasoning: bool) -> None:
-        if not self.stream_tokens or not tok:
-            return
-        if is_reasoning and self._in_reason is not True:
-            self._in_reason = True
-            sys.stdout.write("\033[2;36m[💭 <think>] ")
-        elif (not is_reasoning) and self._in_reason is not False:
-            if self._in_reason is True:
-                sys.stdout.write("\033[0m\n")
-            self._in_reason = False
-            sys.stdout.write("\033[0;97m[💡 Salida] ")
-        sys.stdout.write(tok)
-        sys.stdout.flush()
+        self._hud.on_token(tok, is_reasoning)
 
     def on_task_done(self, item: dict[str, Any]) -> None:
         self.cum_in += int(item.get("input_tokens", 0) or 0)
         self.cum_out += int(item.get("output_tokens", 0) or 0)
         self.cum_cost += float(item.get("cost_usd_1_5", 0.0) or 0.0)
-        if self.stream_tokens:
-            sys.stdout.write("\033[0m\n")
-        ok = bool(item.get("passed"))
-        err = item.get("error", "")
-        badge = "\033[1;32mPASS ✓\033[0m" if ok else ("\033[1;33m" + err + "\033[0m" if err else "\033[1;31mFAIL ✗\033[0m")
-        if item.get("check_type") in ("snake_arena_html", "python_suite_exec"):
-            badge += f" ({float(item.get('score', 0.0)):.0f}/100)"
-        extra = ""
-        if "final_net_worth_usd" in item:
-            extra = f" │ \033[1;33mCapital Final: ${item['final_net_worth_usd']:.2f} (ROI {item['roi_pct']:+.1f}%, Score {item['score']})\033[0m"
-        r_tok = int(item.get("reasoning_tokens", 0) or 0)
-        r_str = f" (💭 {r_tok})" if r_tok > 0 else ""
-        print(
-            f"\033[1;34m└─\033[0m {badge} │ In: {item.get('input_tokens', 0):,} tok · Out: {item.get('output_tokens', 0):,} tok{r_str} "
-            f"│ \033[1;32m${item.get('cost_usd_1_5', 0.0):.6f}\033[0m │ ⏱ {item.get('latency_s', 0.0):.2f}s "
-            f"│ TTFT {item.get('ttft_ms', 0.0):.0f}ms │ \033[1;36m{item.get('gen_tps', 0.0):.1f} tok/s\033[0m{extra}"
-        )
-        for pc in (item.get("passed_checks") or [])[:10]:
-            print(f"     \033[0;32m[OK]\033[0m   {pc}")
-        for fc in (item.get("failed_checks") or [])[:6]:
-            print(f"     \033[0;31m[FAIL]\033[0m {fc}")
+        self._hud.on_task_done(item)
+
+    def close(self) -> None:
+        self._hud.close()
 
 
 def run_vals_suite_live(
@@ -582,115 +563,119 @@ def run_vals_suite_live(
     prompt_tps_list: list[float] = []
     started_at = time.time()
 
-    for idx, task in enumerate(tasks, 1):
-        tid = str(task.get("id", f"task-{idx}"))
-        cat = str(task.get("category", "other"))
-        tui.on_task_start(idx, tid, cat)
+    try:
+        for idx, task in enumerate(tasks, 1):
+            tid = str(task.get("id", f"task-{idx}"))
+            cat = str(task.get("category", "other"))
+            tui.on_task_start(idx, tid, cat)
 
-        res = stream_chat_completion(
-            server_url,
-            [{"role": "user", "content": task["prompt"]}],
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            presence_penalty=presence_penalty,
-            repeat_penalty=repeat_penalty,
-            seed=seed,
-            timeout_s=request_timeout,
-            on_token=tui.on_token if stream_tokens else None,
-        )
-        if res.unclosed_thinking:
-            eval_res: dict[str, Any] = {
-                "passed": False,
-                "score": 0.0,
-                "passed_checks": [],
-                "failed_checks": [f"Model exhausted {res.output_tokens} tokens inside <think> without emitting a final answer."],
+            res = stream_chat_completion(
+                server_url,
+                [{"role": "user", "content": task["prompt"]}],
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                presence_penalty=presence_penalty,
+                repeat_penalty=repeat_penalty,
+                seed=seed,
+                timeout_s=request_timeout,
+                on_token=tui.on_token if stream_tokens else None,
+            )
+            if res.unclosed_thinking:
+                eval_res: dict[str, Any] = {
+                    "passed": False,
+                    "score": 0.0,
+                    "passed_checks": [],
+                    "failed_checks": [f"Model exhausted {res.output_tokens} tokens inside <think> without emitting a final answer."],
+                }
+            elif res.error.startswith("REPEAT_LOOP"):
+                eval_res = {
+                    "passed": False,
+                    "score": 0.0,
+                    "passed_checks": [],
+                    "failed_checks": [f"Aborted degenerate verbatim repetition loop ({res.output_tokens} tok)."],
+                }
+            elif res.error:
+                eval_res = {
+                    "passed": False,
+                    "score": 0.0,
+                    "passed_checks": [],
+                    "failed_checks": [f"Stream error: {res.error}"],
+                }
+            else:
+                eval_res = evaluate_task_detailed(task, res.raw_combined)
+            ok = bool(eval_res["passed"])
+            task_score = float(eval_res.get("score", 100.0 if ok else 0.0))
+            if artifacts_dir and eval_res.get("artifact_html"):
+                artifacts_dir.mkdir(parents=True, exist_ok=True)
+                (artifacts_dir / f"{tid}.html").write_text(str(eval_res["artifact_html"]), encoding="utf-8")
+            if res.gen_tps > 0 and (not res.error or res.unclosed_thinking):
+                speeds.append(res.gen_tps)
+            if res.prompt_tps > 0:
+                prompt_tps_list.append(res.prompt_tps)
+            if res.ttft_ms > 0:
+                ttfts.append(res.ttft_ms)
+
+            detail_item: dict[str, Any] = {
+                "id": tid,
+                "category": cat,
+                "check_type": str(task.get("check_type", "")),
+                "passed": ok,
+                "score": task_score,
+                "input_tokens": res.input_tokens,
+                "output_tokens": res.output_tokens,
+                "reasoning_tokens": res.reasoning_tokens,
+                "cost_usd_1_5": res.cost_usd_1_5,
+                "latency_s": res.latency_s,
+                "ttft_ms": res.ttft_ms,
+                "gen_tps": res.gen_tps,
             }
-        elif res.error.startswith("REPEAT_LOOP"):
-            eval_res = {
-                "passed": False,
-                "score": 0.0,
-                "passed_checks": [],
-                "failed_checks": [f"Aborted degenerate verbatim repetition loop ({res.output_tokens} tok)."],
-            }
-        elif res.error:
-            eval_res = {
-                "passed": False,
-                "score": 0.0,
-                "passed_checks": [],
-                "failed_checks": [f"Stream error: {res.error}"],
-            }
-        else:
-            eval_res = evaluate_task_detailed(task, res.raw_combined)
-        ok = bool(eval_res["passed"])
-        task_score = float(eval_res.get("score", 100.0 if ok else 0.0))
-        if artifacts_dir and eval_res.get("artifact_html"):
-            artifacts_dir.mkdir(parents=True, exist_ok=True)
-            (artifacts_dir / f"{tid}.html").write_text(str(eval_res["artifact_html"]), encoding="utf-8")
-        if res.gen_tps > 0 and (not res.error or res.unclosed_thinking):
-            speeds.append(res.gen_tps)
-        if res.prompt_tps > 0:
-            prompt_tps_list.append(res.prompt_tps)
-        if res.ttft_ms > 0:
-            ttfts.append(res.ttft_ms)
+            if eval_res.get("passed_checks"):
+                detail_item["passed_checks"] = eval_res["passed_checks"]
+            if eval_res.get("failed_checks"):
+                detail_item["failed_checks"] = eval_res["failed_checks"]
+            if res.error:
+                detail_item["error"] = res.error
+            tasks_detail.append(detail_item)
+            tui.on_task_done(detail_item)
+            if progress_cb:
+                progress_cb(idx, total_steps, tid, ok, res.gen_tps, res.error)
 
-        detail_item: dict[str, Any] = {
-            "id": tid,
-            "category": cat,
-            "check_type": str(task.get("check_type", "")),
-            "passed": ok,
-            "score": task_score,
-            "input_tokens": res.input_tokens,
-            "output_tokens": res.output_tokens,
-            "reasoning_tokens": res.reasoning_tokens,
-            "cost_usd_1_5": res.cost_usd_1_5,
-            "latency_s": res.latency_s,
-            "ttft_ms": res.ttft_ms,
-            "gen_tps": res.gen_tps,
-        }
-        if eval_res.get("passed_checks"):
-            detail_item["passed_checks"] = eval_res["passed_checks"]
-        if eval_res.get("failed_checks"):
-            detail_item["failed_checks"] = eval_res["failed_checks"]
-        if res.error:
-            detail_item["error"] = res.error
-        tasks_detail.append(detail_item)
-        tui.on_task_done(detail_item)
-        if progress_cb:
-            progress_cb(idx, total_steps, tid, ok, res.gen_tps, res.error)
+        vending_net_worth: float | None = None
+        vending_roi: float | None = None
+        commerce_score: float | None = None
 
-    vending_net_worth: float | None = None
-    vending_roi: float | None = None
-    commerce_score: float | None = None
-
-    if include_vending_sim:
-        tui.on_task_start(total_steps, "commerce-vending-capital-sim-25", "commerce")
-        v_res = run_vending_simulation(
-            server_url,
-            request_timeout=request_timeout,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            presence_penalty=presence_penalty,
-            repeat_penalty=repeat_penalty,
-            seed=seed,
-            on_token=tui.on_token if stream_tokens else None,
-        )
-        commerce_score = float(v_res["score"])
-        vending_net_worth = float(v_res["final_net_worth_usd"])
-        vending_roi = float(v_res["roi_pct"])
-        if v_res.get("gen_tps", 0) > 0:
-            speeds.append(float(v_res["gen_tps"]))
-        if v_res.get("ttft_ms", 0) > 0:
-            ttfts.append(float(v_res["ttft_ms"]))
-        tasks_detail.append(v_res)
-        tui.on_task_done(v_res)
-        if progress_cb:
-            progress_cb(total_steps, total_steps, str(v_res["id"]), bool(v_res["passed"]), float(v_res["gen_tps"]), str(v_res.get("error", "")))
+        if include_vending_sim:
+            tui.on_task_start(total_steps, "commerce-vending-capital-sim-25", "commerce")
+            v_res = run_vending_simulation(
+                server_url,
+                request_timeout=request_timeout,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                presence_penalty=presence_penalty,
+                repeat_penalty=repeat_penalty,
+                seed=seed,
+                on_token=tui.on_token if stream_tokens else None,
+            )
+            commerce_score = float(v_res["score"])
+            vending_net_worth = float(v_res["final_net_worth_usd"])
+            vending_roi = float(v_res["roi_pct"])
+            if v_res.get("gen_tps", 0) > 0:
+                speeds.append(float(v_res["gen_tps"]))
+            if v_res.get("ttft_ms", 0) > 0:
+                ttfts.append(float(v_res["ttft_ms"]))
+            tasks_detail.append(v_res)
+            tui.on_task_done(v_res)
+            if progress_cb:
+                progress_cb(total_steps, total_steps, str(v_res["id"]), bool(v_res["passed"]), float(v_res["gen_tps"]), str(v_res.get("error", "")))
+    finally:
+        if hasattr(tui, "close"):
+            tui.close()
 
     elapsed_s = round(time.time() - started_at, 2)
     avg_tps = round(sum(speeds) / len(speeds), 2) if speeds else 0.0
